@@ -1,0 +1,19 @@
+spring:
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+      - org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration
+      - org.springframework.boot.autoconfigure.flyway.FlywayAutoConfiguration
+
+scheduler:
+  persistence:
+    enabled: false
+  worker-count: 2
+  default-policy: PRIORITY
+  failure-policy: FAIL_CASCADE
+  schedule-poll-interval-ms: 20
+  retry:
+    initial-delay-ms: 50
+    max-delay-ms: 500
+    multiplier: 2.0
+    jitter-factor: 0.0
