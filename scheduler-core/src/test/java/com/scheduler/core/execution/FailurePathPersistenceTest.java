@@ -294,8 +294,8 @@ class FailurePathPersistenceTest {
                     .get(3, TimeUnit.SECONDS);
 
             assertThat(outcomePersisted.get()).isTrue();
-            assertThat(parentResult.finalStatus()).isEqualTo(JobStatus.COMPLETED);
-            assertThat(healthyChildResult.finalStatus()).isEqualTo(JobStatus.COMPLETED);
+            assertThat(parentResult.finalAttemptStatus()).isEqualTo(JobStatus.COMPLETED);
+            assertThat(healthyChildResult.finalAttemptStatus()).isEqualTo(JobStatus.COMPLETED);
             assertThat(cancelledChild.getStatus()).isEqualTo(JobStatus.CANCELLED);
             assertThat(engine.availableWorkerCount()).isEqualTo(1);
         }
