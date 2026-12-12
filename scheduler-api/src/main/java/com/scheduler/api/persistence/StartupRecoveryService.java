@@ -206,7 +206,7 @@ public class StartupRecoveryService {
                 .toList();
 
         RecoveryReport report = new RecoveryReport(domainJobs.size(), recoveredRunning, requeuedRunning, failedRunning);
-        log.info("Startup recovery restored {} jobs (interrupted RUNNING={}, requeued={}, failed={})",
+        log.info("Recovery performed totalRestored={} recoveredRunning={} requeuedRunning={} failedRunning={}",
                 domainJobs.size(), recoveredRunning, requeuedRunning, failedRunning);
         return new PreparedRecovery(domainJobs, report);
     }

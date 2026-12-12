@@ -24,6 +24,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -52,11 +53,13 @@ public final class JobExecutionEngine implements AutoCloseable {
     private final TimeoutScheduler timeoutScheduler;
     private final boolean ownsTimeoutScheduler;
     private final JobPersistencePort persistencePort;
+    private final SchedulerMetricsListener metricsListener;
     private final Clock clock;
     private final Duration schedulePollInterval;
 
     private final ConcurrentMap<JobId, CompletableFuture<JobExecutionResult>> completionFutures =
             new ConcurrentHashMap<>();
+    private final Set<JobId> cancelledRunningIds = ConcurrentHashMap.newKeySet();
 
     private final ReentrantLock dispatchLock = new ReentrantLock();
     private final Condition dispatchCondition = dispatchLock.newCondition();
@@ -99,6 +102,7 @@ public final class JobExecutionEngine implements AutoCloseable {
                 DefaultFailureClassifier.defaults(),
                 new ScheduledExecutorTimeoutScheduler(),
                 JobPersistencePort.NO_OP,
+                SchedulerMetricsListener.NO_OP,
                 true
         );
     }
@@ -125,6 +129,7 @@ public final class JobExecutionEngine implements AutoCloseable {
                 failureClassifier,
                 timeoutScheduler,
                 JobPersistencePort.NO_OP,
+                SchedulerMetricsListener.NO_OP,
                 false
         );
     }
@@ -152,6 +157,36 @@ public final class JobExecutionEngine implements AutoCloseable {
                 failureClassifier,
                 timeoutScheduler,
                 persistencePort,
+                SchedulerMetricsListener.NO_OP,
+                false
+        );
+    }
+
+    public JobExecutionEngine(
+            DependencyManager dependencyManager,
+            SchedulingPolicy initialPolicy,
+            int workerCount,
+            JobHandlerRegistry handlerRegistry,
+            Clock clock,
+            Duration schedulePollInterval,
+            RetryPolicy retryPolicy,
+            FailureClassifier failureClassifier,
+            TimeoutScheduler timeoutScheduler,
+            JobPersistencePort persistencePort,
+            SchedulerMetricsListener metricsListener
+    ) {
+        this(
+                dependencyManager,
+                initialPolicy,
+                workerCount,
+                handlerRegistry,
+                clock,
+                schedulePollInterval,
+                retryPolicy,
+                failureClassifier,
+                timeoutScheduler,
+                persistencePort,
+                metricsListener,
                 false
         );
     }
@@ -167,6 +202,7 @@ public final class JobExecutionEngine implements AutoCloseable {
             FailureClassifier failureClassifier,
             TimeoutScheduler timeoutScheduler,
             JobPersistencePort persistencePort,
+            SchedulerMetricsListener metricsListener,
             boolean ownsTimeoutScheduler
     ) {
         this.dependencyManager = Objects.requireNonNull(dependencyManager, "dependencyManager must not be null");
@@ -176,6 +212,7 @@ public final class JobExecutionEngine implements AutoCloseable {
         this.handlerRegistry = Objects.requireNonNull(handlerRegistry, "handlerRegistry must not be null");
         this.timeoutScheduler = Objects.requireNonNull(timeoutScheduler, "timeoutScheduler must not be null");
         this.persistencePort = Objects.requireNonNull(persistencePort, "persistencePort must not be null");
+        this.metricsListener = Objects.requireNonNull(metricsListener, "metricsListener must not be null");
         this.ownsTimeoutScheduler = ownsTimeoutScheduler;
         this.workerPool = new WorkerPool(
                 workerCount,
@@ -183,7 +220,8 @@ public final class JobExecutionEngine implements AutoCloseable {
                 Objects.requireNonNull(retryPolicy, "retryPolicy must not be null"),
                 Objects.requireNonNull(failureClassifier, "failureClassifier must not be null"),
                 timeoutScheduler,
-                persistencePort
+                persistencePort,
+                metricsListener
         );
         this.schedulePollInterval = Objects.requireNonNull(schedulePollInterval, "schedulePollInterval must not be null");
         if (schedulePollInterval.isZero() || schedulePollInterval.isNegative()) {
@@ -233,6 +271,9 @@ public final class JobExecutionEngine implements AutoCloseable {
             completionFutures.remove(job.getId());
             throw persistenceFailure;
         }
+        log.info("Job submitted jobId={} jobType={} jobStatus={} executionSequence={}",
+                job.getId(), job.getJobType(), job.getStatus(), job.getExecutionSequence());
+        notifyMetricsSafely(() -> metricsListener.onJobSubmitted(job));
         if (immediatelyReady) {
             readyQueue.enqueue(job, now);
             signalDispatcher();
@@ -247,6 +288,12 @@ public final class JobExecutionEngine implements AutoCloseable {
         Objects.requireNonNull(jobs, "jobs must not be null");
         Instant now = clock.instant();
         List<Job> readyJobs = dependencyManager.registerBatch(jobs, now);
+
+        for (Job job : jobs) {
+            log.info("Job submitted jobId={} jobType={} jobStatus={} executionSequence={}",
+                    job.getId(), job.getJobType(), job.getStatus(), job.getExecutionSequence());
+            notifyMetricsSafely(() -> metricsListener.onJobSubmitted(job));
+        }
 
         List<CompletableFuture<JobExecutionResult>> futures = jobs.stream()
                 .map(job -> completionFutures.computeIfAbsent(job.getId(), ignored -> new CompletableFuture<>()))
@@ -344,6 +391,18 @@ public final class JobExecutionEngine implements AutoCloseable {
         }
         persistencePort.persistCancellation(job, cascadeCancelled);
 
+        if (wasRunning || previousStatus == JobStatus.RUNNING) {
+            cancelledRunningIds.add(jobId);
+        }
+        log.info("Job cancelled jobId={} executionSequence={} jobStatus=CANCELLED cascadeCount={} failureReason={}",
+                jobId, job.getExecutionSequence(), cascadeCancelled.size(), reason);
+        notifyMetricsSafely(() -> {
+            metricsListener.onJobCancelled(job);
+            for (Job dependent : cascadeCancelled) {
+                metricsListener.onJobCancelled(dependent);
+            }
+        });
+
         if (!wasRunning || previousStatus != JobStatus.RUNNING) {
             completeTerminalFuture(jobId, JobStatus.CANCELLED, now, reason);
         }
@@ -378,6 +437,10 @@ public final class JobExecutionEngine implements AutoCloseable {
         boolean depsCompleted = dependencyManager.areAllPrerequisitesCompleted(jobId);
         job.manualRetry(now, depsCompleted, reason);
         beforeReadyEnqueue.accept(job);
+
+        log.info("Manual retry scheduled jobId={} executionSequence={} jobStatus={} retryCount={} nextRetryAt={}",
+                jobId, job.getExecutionSequence(), job.getStatus(), job.getRetryCount(), job.getScheduledAt());
+        notifyMetricsSafely(() -> metricsListener.onRetryScheduled(job, job.getScheduledAt()));
 
         CompletableFuture<JobExecutionResult> freshFuture = new CompletableFuture<>();
         completionFutures.put(jobId, freshFuture);
@@ -460,6 +523,14 @@ public final class JobExecutionEngine implements AutoCloseable {
 
     public List<Job> queuedJobsSnapshot() {
         return readyQueue.snapshot(clock.instant());
+    }
+
+    public int readyQueueSize() {
+        return readyQueue.size();
+    }
+
+    public int waitingQueueSize() {
+        return dependencyManager.waitingJobCount();
     }
 
     public List<WorkerSnapshot> workerSnapshots() {
@@ -573,7 +644,18 @@ public final class JobExecutionEngine implements AutoCloseable {
                 if (job != null && attempt != null) {
                     persistencePort.recordExecutionOutcome(job, attempt, List.of());
                 }
+                Duration execDuration = nonNegativeDuration(result.startedAt(), finishedAt);
+                notifyMetricsSafely(() -> {
+                    metricsListener.onAttemptFinished(result, execDuration);
+                    if (result.timedOut() && job != null) {
+                        metricsListener.onJobTimedOut(job, result.attemptNumber());
+                    }
+                    if (job != null && job.getStatus() != JobStatus.CANCELLED) {
+                        metricsListener.onRetryScheduled(job, result.nextRetryAt());
+                    }
+                });
                 if (job != null && job.getStatus() == JobStatus.CANCELLED) {
+                    cancelledRunningIds.remove(result.jobId());
                     completeTerminalFuture(result.jobId(), JobStatus.CANCELLED, finishedAt, "Cancelled");
                 }
             } catch (RuntimeException persistEx) {
@@ -599,8 +681,8 @@ public final class JobExecutionEngine implements AutoCloseable {
                 affectedDependents = dependencyManager.onJobCancelled(result.jobId(), finishedAt);
             }
         } catch (RuntimeException depEx) {
-            log.error("In-memory dependency reconciliation failed after job {} finished as {}",
-                    result.jobId(), status, depEx);
+            log.error("In-memory dependency reconciliation failed jobId={} jobStatus={} failureReason={}",
+                    result.jobId(), status, depEx.getMessage(), depEx);
         }
 
         CompletableFuture<JobExecutionResult> future = completionFutures.get(result.jobId());
@@ -615,6 +697,40 @@ public final class JobExecutionEngine implements AutoCloseable {
             signalDispatcher();
             throw persistEx;
         }
+
+        Duration execDuration = nonNegativeDuration(result.startedAt(), finishedAt);
+        List<Job> cascadedSnapshot = affectedDependents;
+        notifyMetricsSafely(() -> {
+            metricsListener.onAttemptFinished(result, execDuration);
+            if (result.timedOut() && job != null) {
+                metricsListener.onJobTimedOut(job, result.attemptNumber());
+            }
+            if (status == JobStatus.COMPLETED) {
+                if (job != null) {
+                    metricsListener.onJobCompleted(job, result);
+                }
+            } else if (status == JobStatus.FAILED) {
+                if (job != null) {
+                    metricsListener.onJobFailed(job);
+                }
+                for (Job dependent : cascadedSnapshot) {
+                    if (dependent.getStatus() == JobStatus.FAILED) {
+                        metricsListener.onJobFailed(dependent);
+                    } else if (dependent.getStatus() == JobStatus.CANCELLED) {
+                        metricsListener.onJobCancelled(dependent);
+                    }
+                }
+            } else if (status == JobStatus.CANCELLED) {
+                if (!cancelledRunningIds.remove(result.jobId()) && job != null) {
+                    metricsListener.onJobCancelled(job);
+                }
+                for (Job dependent : cascadedSnapshot) {
+                    if (dependent.getStatus() == JobStatus.CANCELLED) {
+                        metricsListener.onJobCancelled(dependent);
+                    }
+                }
+            }
+        });
 
         try {
             if (status == JobStatus.COMPLETED) {
@@ -682,6 +798,22 @@ public final class JobExecutionEngine implements AutoCloseable {
         } finally {
             dispatchLock.unlock();
         }
+    }
+
+    private void notifyMetricsSafely(Runnable action) {
+        try {
+            action.run();
+        } catch (RuntimeException ex) {
+            log.warn("SchedulerMetricsListener invocation failed failureReason={}", ex.getMessage(), ex);
+        }
+    }
+
+    private static Duration nonNegativeDuration(Instant start, Instant end) {
+        if (start == null || end == null) {
+            return Duration.ZERO;
+        }
+        Duration duration = Duration.between(start, end);
+        return duration.isNegative() ? Duration.ZERO : duration;
     }
 
     private void awaitNextCycle() throws InterruptedException {

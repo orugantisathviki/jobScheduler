@@ -410,6 +410,21 @@ public final class DependencyManager {
         }
     }
 
+    public int waitingJobCount() {
+        lock.lock();
+        try {
+            int count = 0;
+            for (Job job : jobsById.values()) {
+                if (job.getStatus() == JobStatus.WAITING) {
+                    count++;
+                }
+            }
+            return count;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public List<Job> listAllJobs() {
         lock.lock();
         try {

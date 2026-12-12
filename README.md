@@ -114,7 +114,90 @@ The project is organized into decoupled modules so the core scheduling engine re
   - `RUNNING` (orphaned by crash): locates the unfinished attempt, closes it as `INTERRUPTED` (`"Execution interrupted by application restart"`) without duplicating `attempt_number`, and either consumes one retry via `RetryPolicy` (`retry_count < max_retries` → `WAITING`) or marks `FAILED` (`max_retries = 0` or exhausted).
 - **Delivery Semantics & Deployment Scope**:
   - **At-least-once delivery**: For retryable/recoverable jobs, if a process crashes after executing external side effects and before committing `COMPLETED`, recovery will re-execute the job. Handlers interacting with external systems should use stable idempotency keys.
-  - **Single-instance scope**: Designed for a single scheduler application instance. `execution_owner`, `worker_id`, and `lease_until` are persisted for diagnostics and recovery; multi-instance distributed leader election / heartbeat lease stealing is intentionally out of scope for Phase 7.
+  - **Single-instance scope**: Designed for a single scheduler application instance. `execution_owner`, `worker_id`, and `lease_until` are persisted for diagnostics and recovery; multi-instance distributed leader election / heartbeat lease stealing is intentionally out of scope for Phases 7–8.
+
+### Phase 8: Scheduler Observability and Monitoring
+- **Pure-Core Lifecycle Hook (`SchedulerMetricsListener`)**:
+  - `scheduler-core` emits verified lifecycle events (`onJobSubmitted`, `onExecutionStarted`, `onAttemptFinished`, `onJobCompleted`, `onJobFailed`, `onJobCancelled`, `onRetryScheduled`, `onJobTimedOut`) and live counts (`readyQueueSize`, `waitingQueueSize`) with zero Spring, Actuator, or Micrometer dependencies.
+- **Micrometer Instrumentation (`MicrometerSchedulerMetrics` & `SchedulerEngineConfig.schedulerStateMeterBinder`)**:
+  - Binds low-cardinality `Counter`, `Gauge`, and `Timer` meters without high-cardinality `jobId` tags.
+  - Only updates outcome counters after persistence commits succeed; failed DB claims and listener exceptions never leak worker slots or falsely inflate completion counts.
+- **Spring Boot Actuator & Prometheus**:
+  - Exposes `/actuator/health`, `/actuator/info`, `/actuator/metrics`, and `/actuator/prometheus`.
+  - Sensitive operational endpoints (`/actuator/env`, `/actuator/configprops`, etc.) are not exposed; `management.endpoint.health.show-details` is `never` with `show-components: always` (`db` and custom `scheduler` health indicators).
+- **Monitoring REST API (`/api/scheduler/monitoring`)**:
+  - Backed strictly by live in-memory engine state and Micrometer counters/timers so frequent monitoring polls incur zero database queries.
+  - Clearly distinguishes cumulative counters/timers from point-in-time queue and worker gauges.
+- **Structured Logging**:
+  - Emits structured key-value log fields (`jobId`, `attemptNumber`, `executionSequence`, `workerId`, `jobStatus`, `executionDuration`, `failureReason`) across submission, claim, execution start/complete/fail/timeout/cancel, retry scheduling, and crash recovery while never logging payloads or credentials.
+
+## Metrics Reference
+
+| Micrometer Name | Type | Prometheus Name | Semantics |
+|---|---|---|---|
+| `scheduler.jobs.submitted` | Counter | `scheduler_jobs_submitted_total` | Cumulative jobs accepted by `JobExecutionEngine` |
+| `scheduler.jobs.completed` | Counter | `scheduler_jobs_completed_total` | Cumulative jobs reaching terminal `COMPLETED` |
+| `scheduler.jobs.failed` | Counter | `scheduler_jobs_failed_total` | Cumulative jobs reaching terminal `FAILED` |
+| `scheduler.jobs.cancelled` | Counter | `scheduler_jobs_cancelled_total` | Cumulative cancelled jobs (including cascades) |
+| `scheduler.jobs.retried` | Counter | `scheduler_jobs_retried_total` | Cumulative automatic + manual retry schedules |
+| `scheduler.jobs.timed_out` | Counter | `scheduler_jobs_timed_out_total` | Cumulative worker attempt timeouts |
+| `scheduler.queue.ready.size` | Gauge | `scheduler_queue_ready_size` | Current `READY` priority queue size |
+| `scheduler.queue.waiting.size` | Gauge | `scheduler_queue_waiting_size` | Current `WAITING` jobs (schedule/backoff/DAG) |
+| `scheduler.workers.active` | Gauge | `scheduler_workers_active` | Currently busy worker threads |
+| `scheduler.workers.available` | Gauge | `scheduler_workers_available` | Currently idle worker slots |
+| `scheduler.workers.total` | Gauge | `scheduler_workers` | Fixed configured worker pool capacity |
+| `scheduler.job.execution.duration` | Timer | `scheduler_job_execution_duration_seconds_*` | Attempt execution duration |
+| `scheduler.job.queue.wait.duration` | Timer | `scheduler_job_queue_wait_duration_seconds_*` | Queue wait from `max(submittedAt, scheduledAt)` to claim |
+
+## Monitoring REST API & Actuator
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /api/scheduler/monitoring/summary` | Combined cumulative job counters + current engine/queue/worker state |
+| `GET /api/scheduler/monitoring/workers` | Worker pool capacity, utilization, and per-slot snapshots |
+| `GET /api/scheduler/monitoring/queue` | Live `readyQueueSize`, `waitingQueueSize`, and ordered `READY` job DTOs |
+| `GET /api/scheduler/monitoring/metrics` | Detailed cumulative counters/timers + point-in-time queue/worker snapshot |
+| `GET /actuator/health` | Aggregate health (`UP`/`DOWN`) with `db` and `scheduler` component status |
+| `GET /actuator/info` | Non-sensitive application metadata & deployment scope |
+| `GET /actuator/metrics` | Micrometer metric catalog and inspection |
+| `GET /actuator/prometheus` | Prometheus text exposition scrape endpoint |
+
+Example `GET /api/scheduler/monitoring/summary` response:
+
+```json
+{
+  "capturedAt": "2026-12-12T12:50:30Z",
+  "activePolicy": "HYBRID",
+  "engineRunning": true,
+  "cumulative": {
+    "submittedJobs": 12,
+    "completedJobs": 9,
+    "failedJobs": 1,
+    "cancelledJobs": 1,
+    "retriedJobs": 2,
+    "timedOutJobs": 1
+  },
+  "current": {
+    "readyQueueSize": 0,
+    "waitingQueueSize": 0,
+    "activeWorkers": 1,
+    "availableWorkers": 3,
+    "totalWorkers": 4,
+    "workerUtilization": 0.25
+  }
+}
+```
+
+Example Prometheus `prometheus.yml` scrape configuration:
+
+```yaml
+scrape_configs:
+  - job_name: "job-scheduler-api"
+    metrics_path: "/actuator/prometheus"
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["localhost:8080"]
+```
 
 ## Configuration (Environment Variables)
 
@@ -153,5 +236,13 @@ To run the REST API locally against PostgreSQL:
 
 ```bash
 mvn -pl scheduler-api spring-boot:run
+```
+
+Inspect live monitoring endpoints while running:
+
+```bash
+curl http://localhost:8080/api/scheduler/monitoring/summary
+curl http://localhost:8080/actuator/health
+curl http://localhost:8080/actuator/prometheus
 ```
 

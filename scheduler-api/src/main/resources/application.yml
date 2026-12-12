@@ -38,4 +38,17 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,metrics
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: never
+      show-components: always
+  health:
+    db:
+      enabled: true
+
+info:
+  app:
+    name: job-scheduler-api
+    description: Intelligent Job Scheduling and Execution Engine
+    deployment-scope: single-instance

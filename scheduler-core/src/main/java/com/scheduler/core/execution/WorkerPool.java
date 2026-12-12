@@ -61,6 +61,7 @@ public final class WorkerPool implements AutoCloseable {
     private final TimeoutScheduler timeoutScheduler;
     private final boolean ownsTimeoutScheduler;
     private final JobPersistencePort persistencePort;
+    private final SchedulerMetricsListener metricsListener;
     private final ExecutorService executorService;
     private final BlockingQueue<WorkerSlot> availableSlots;
     private final List<WorkerSlot> allSlots;
@@ -90,7 +91,7 @@ public final class WorkerPool implements AutoCloseable {
             TimeoutScheduler timeoutScheduler
     ) {
         this(workerCount, clock, retryPolicy, failureClassifier, timeoutScheduler,
-                JobPersistencePort.NO_OP, false);
+                JobPersistencePort.NO_OP, SchedulerMetricsListener.NO_OP, false);
     }
 
     public WorkerPool(
@@ -102,7 +103,20 @@ public final class WorkerPool implements AutoCloseable {
             JobPersistencePort persistencePort
     ) {
         this(workerCount, clock, retryPolicy, failureClassifier, timeoutScheduler,
-                persistencePort, false);
+                persistencePort, SchedulerMetricsListener.NO_OP, false);
+    }
+
+    public WorkerPool(
+            int workerCount,
+            Clock clock,
+            RetryPolicy retryPolicy,
+            FailureClassifier failureClassifier,
+            TimeoutScheduler timeoutScheduler,
+            JobPersistencePort persistencePort,
+            SchedulerMetricsListener metricsListener
+    ) {
+        this(workerCount, clock, retryPolicy, failureClassifier, timeoutScheduler,
+                persistencePort, metricsListener, false);
     }
 
     private WorkerPool(
@@ -114,7 +128,7 @@ public final class WorkerPool implements AutoCloseable {
             boolean ownsTimeoutScheduler
     ) {
         this(workerCount, clock, retryPolicy, failureClassifier, timeoutScheduler,
-                JobPersistencePort.NO_OP, ownsTimeoutScheduler);
+                JobPersistencePort.NO_OP, SchedulerMetricsListener.NO_OP, ownsTimeoutScheduler);
     }
 
     private WorkerPool(
@@ -124,6 +138,7 @@ public final class WorkerPool implements AutoCloseable {
             FailureClassifier failureClassifier,
             TimeoutScheduler timeoutScheduler,
             JobPersistencePort persistencePort,
+            SchedulerMetricsListener metricsListener,
             boolean ownsTimeoutScheduler
     ) {
         if (workerCount < 1) {
@@ -135,6 +150,7 @@ public final class WorkerPool implements AutoCloseable {
         this.failureClassifier = Objects.requireNonNull(failureClassifier, "failureClassifier must not be null");
         this.timeoutScheduler = Objects.requireNonNull(timeoutScheduler, "timeoutScheduler must not be null");
         this.persistencePort = Objects.requireNonNull(persistencePort, "persistencePort must not be null");
+        this.metricsListener = Objects.requireNonNull(metricsListener, "metricsListener must not be null");
         this.ownsTimeoutScheduler = ownsTimeoutScheduler;
         this.executorService = Executors.newFixedThreadPool(workerCount, namedWorkerThreadFactory());
         this.availableSlots = new ArrayBlockingQueue<>(workerCount);
@@ -203,13 +219,14 @@ public final class WorkerPool implements AutoCloseable {
         try {
             claimedInDb = persistencePort.tryClaimExecution(job, slot.workerId(), attemptNumber, startedAt);
         } catch (RuntimeException claimFailure) {
-            log.error("Database execution claim failed for job {}; handler will not execute", job.getId(), claimFailure);
+            log.error("Database execution claim failed jobId={} attemptNumber={} workerId={} jobStatus={} failureReason={}",
+                    job.getId(), attemptNumber, slot.workerId(), job.getStatus(), extractErrorMessage(claimFailure), claimFailure);
             releaseSlot(slot);
             return Optional.empty();
         }
         if (!claimedInDb) {
-            log.info("Job {} was not claimed in durable storage (already claimed or ineligible); skipping dispatch",
-                    job.getId());
+            log.info("Job claim rejected jobId={} attemptNumber={} workerId={} jobStatus={}",
+                    job.getId(), attemptNumber, slot.workerId(), job.getStatus());
             releaseSlot(slot);
             return Optional.empty();
         }
@@ -221,13 +238,17 @@ public final class WorkerPool implements AutoCloseable {
             try {
                 persistencePort.abortClaimedExecution(job, attemptNumber, startedAt, now, reason);
             } catch (RuntimeException reconcileEx) {
-                log.error("Failed to reconcile aborted claim for job {}", job.getId(), reconcileEx);
+                log.error("Failed to reconcile aborted claim jobId={} attemptNumber={} workerId={} failureReason={}",
+                        job.getId(), attemptNumber, slot.workerId(), extractErrorMessage(reconcileEx), reconcileEx);
             }
             releaseSlot(slot);
             return Optional.empty();
         }
 
         long attemptSequence = job.getExecutionSequence();
+        log.info("Job claimed jobId={} attemptNumber={} executionSequence={} workerId={} jobStatus=RUNNING",
+                job.getId(), attemptNumber, attemptSequence, slot.workerId());
+        Duration queueWait = computeQueueWait(job, startedAt);
 
         CompletableFuture<JobExecutionResult> completionFuture = new CompletableFuture<>();
         ActiveExecution active = new ActiveExecution(job.getId(), attemptNumber, job.getTimeout());
@@ -246,7 +267,7 @@ public final class WorkerPool implements AutoCloseable {
             active.attachTimeoutHandle(timeoutHandle);
 
             Future<?> submittedFuture = executorService.submit(() ->
-                    executeOnWorker(job, slot, handler, startedAt, attemptSequence, attemptNumber,
+                    executeOnWorker(job, slot, handler, startedAt, queueWait, attemptSequence, attemptNumber,
                             active, completionFuture, onFinished));
             active.attachFuture(submittedFuture);
         } catch (RuntimeException submitFailure) {
@@ -282,6 +303,7 @@ public final class WorkerPool implements AutoCloseable {
             WorkerSlot slot,
             JobHandler handler,
             Instant startedAt,
+            Duration queueWait,
             long attemptSequence,
             int attemptNumber,
             ActiveExecution active,
@@ -289,6 +311,9 @@ public final class WorkerPool implements AutoCloseable {
             Consumer<JobExecutionResult> onFinished
     ) {
         active.attachWorkerThread(Thread.currentThread());
+        log.info("Execution started jobId={} attemptNumber={} executionSequence={} workerId={} jobStatus=RUNNING",
+                job.getId(), attemptNumber, attemptSequence, slot.workerId());
+        notifyListenerSafely(() -> metricsListener.onExecutionStarted(job, attemptNumber, queueWait));
         JobExecutionContext context = new JobExecutionContext(
                 job.getId(),
                 job.getName(),
@@ -339,6 +364,9 @@ public final class WorkerPool implements AutoCloseable {
                 );
                 job.recordCancelledAttemptIfMatches(attemptSequence, finishedAt, errorMessage, attempt);
                 slot.incrementCancelled();
+                log.info("Job cancelled jobId={} attemptNumber={} executionSequence={} workerId={} jobStatus=CANCELLED executionDuration={} failureReason={}",
+                        job.getId(), attemptNumber, attemptSequence, slot.workerId(),
+                        nonNegativeDuration(startedAt, finishedAt), errorMessage);
             } else if (active.timedOut.get()) {
                 timedOutOutcome = true;
                 JobTimeoutException timeoutException = new JobTimeoutException(job.getId(), job.getTimeout());
@@ -374,6 +402,9 @@ public final class WorkerPool implements AutoCloseable {
                 if (job.completeIfAttempt(attemptSequence, finishedAt, attempt)) {
                     slot.incrementCompleted();
                     finalStatus = JobStatus.COMPLETED;
+                    Duration execDuration = nonNegativeDuration(startedAt, finishedAt);
+                    log.info("Execution completed jobId={} attemptNumber={} executionSequence={} workerId={} jobStatus=COMPLETED executionDuration={}",
+                            job.getId(), attemptNumber, attemptSequence, slot.workerId(), execDuration);
                 } else {
                     // Concurrently cancelled between check and job lock
                     finalStatus = JobStatus.CANCELLED;
@@ -462,8 +493,9 @@ public final class WorkerPool implements AutoCloseable {
             if (job.scheduleAutomaticRetryIfAttempt(
                     attemptSequence, plan.nextRetryAt(), finishedAt, errorMessage, attempt)) {
                 slot.incrementFailed();
-                log.warn("Job {} attempt #{} failed on {} ({}); scheduled retry at {}",
-                        job.getId(), attemptNumber, slot.workerId(), errorMessage, plan.nextRetryAt());
+                Duration execDuration = nonNegativeDuration(startedAt, finishedAt);
+                log.warn("Retry scheduled jobId={} attemptNumber={} executionSequence={} workerId={} jobStatus=WAITING executionDuration={} nextRetryAt={} failureReason={}",
+                        job.getId(), attemptNumber, attemptSequence, slot.workerId(), execDuration, plan.nextRetryAt(), errorMessage);
                 return new OutcomeResolution(
                         JobStatus.WAITING, errorMessage, RetryDecision.SCHEDULED_RETRY, plan.nextRetryAt());
             }
@@ -486,8 +518,9 @@ public final class WorkerPool implements AutoCloseable {
         );
         if (job.failIfAttempt(attemptSequence, finishedAt, errorMessage, attempt)) {
             slot.incrementFailed();
-            log.warn("Job {} attempt #{} failed permanently on {} ({}): {}",
-                    job.getId(), attemptNumber, slot.workerId(), terminalDecision, errorMessage);
+            Duration execDuration = nonNegativeDuration(startedAt, finishedAt);
+            log.warn("Execution failed jobId={} attemptNumber={} executionSequence={} workerId={} jobStatus=FAILED executionDuration={} retryDecision={} failureReason={}",
+                    job.getId(), attemptNumber, attemptSequence, slot.workerId(), execDuration, terminalDecision, errorMessage);
             return new OutcomeResolution(JobStatus.FAILED, errorMessage, terminalDecision, null);
         }
 
@@ -507,6 +540,26 @@ public final class WorkerPool implements AutoCloseable {
         job.recordCancelledAttemptIfMatches(attemptSequence, finishedAt, "Cancelled", cancelAttempt);
         slot.incrementCancelled();
         return new OutcomeResolution(JobStatus.CANCELLED, "Cancelled", RetryDecision.NOT_APPLICABLE, null);
+    }
+
+    private static Duration computeQueueWait(Job job, Instant startedAt) {
+        Instant origin = job.getScheduledAt().isAfter(job.getSubmittedAt())
+                ? job.getScheduledAt()
+                : job.getSubmittedAt();
+        return nonNegativeDuration(origin, startedAt);
+    }
+
+    private static Duration nonNegativeDuration(Instant start, Instant end) {
+        Duration duration = Duration.between(start, end);
+        return duration.isNegative() ? Duration.ZERO : duration;
+    }
+
+    private static void notifyListenerSafely(Runnable action) {
+        try {
+            action.run();
+        } catch (RuntimeException listenerEx) {
+            log.warn("SchedulerMetricsListener callback threw unexpected exception", listenerEx);
+        }
     }
 
     private static String extractErrorMessage(Throwable failure) {
@@ -717,7 +770,8 @@ public final class WorkerPool implements AutoCloseable {
             timedOut.set(true);
             cancellationRequested.set(true);
             interruptWorker();
-            log.warn("Job {} attempt #{} exceeded timeout ({})", jobId, attemptNumber, timeout);
+            log.warn("Job timed out jobId={} attemptNumber={} jobStatus=RUNNING failureReason=Execution exceeded timeout ({})",
+                    jobId, attemptNumber, timeout);
         }
 
         private void requestUserCancellation() {
