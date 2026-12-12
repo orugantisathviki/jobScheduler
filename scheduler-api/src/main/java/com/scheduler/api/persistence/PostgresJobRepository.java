@@ -140,7 +140,17 @@ public class PostgresJobRepository implements JobRepository {
         Pageable effectivePageable = pageable.isPaged()
                 ? pageable
                 : PageRequest.of(0, 1000, Sort.by(Sort.Order.desc("submittedAt"), Sort.Order.asc("id")));
-        Page<JobEntity> pageResult = jobJpaRepository.findFiltered(statusFilter, normalizedType, effectivePageable);
+        Page<JobEntity> pageResult;
+        if (statusFilter != null && normalizedType != null) {
+            pageResult = jobJpaRepository.findByDeletedAtIsNullAndStatusAndJobTypeIgnoreCase(
+                    statusFilter, normalizedType, effectivePageable);
+        } else if (statusFilter != null) {
+            pageResult = jobJpaRepository.findByDeletedAtIsNullAndStatus(statusFilter, effectivePageable);
+        } else if (normalizedType != null) {
+            pageResult = jobJpaRepository.findByDeletedAtIsNullAndJobTypeIgnoreCase(normalizedType, effectivePageable);
+        } else {
+            pageResult = jobJpaRepository.findByDeletedAtIsNull(effectivePageable);
+        }
         List<JobEntity> entities = pageResult.getContent();
         if (entities.isEmpty()) {
             return List.of();

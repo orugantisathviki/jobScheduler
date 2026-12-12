@@ -8,6 +8,7 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.util.List;
@@ -23,18 +24,19 @@ public interface JobJpaRepository extends JpaRepository<JobEntity, UUID> {
 
     List<JobEntity> findAllByDeletedAtIsNullOrderBySubmittedAtDescIdAsc();
 
-    @Query("""
-            SELECT j FROM JobEntity j
-            WHERE j.deletedAt IS NULL
-              AND (:status IS NULL OR j.status = :status)
-              AND (:jobType IS NULL OR LOWER(j.jobType) = LOWER(:jobType))
-            """)
-    Page<JobEntity> findFiltered(
-            @Param("status") JobStatus status,
-            @Param("jobType") String jobType,
+    Page<JobEntity> findByDeletedAtIsNull(Pageable pageable);
+
+    Page<JobEntity> findByDeletedAtIsNullAndStatus(JobStatus status, Pageable pageable);
+
+    Page<JobEntity> findByDeletedAtIsNullAndJobTypeIgnoreCase(String jobType, Pageable pageable);
+
+    Page<JobEntity> findByDeletedAtIsNullAndStatusAndJobTypeIgnoreCase(
+            JobStatus status,
+            String jobType,
             Pageable pageable
     );
 
+    @Transactional
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query(value = """
             UPDATE jobs
@@ -58,6 +60,7 @@ public interface JobJpaRepository extends JpaRepository<JobEntity, UUID> {
             @Param("leaseUntil") Instant leaseUntil
     );
 
+    @Transactional
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query(value = """
             UPDATE jobs
@@ -84,6 +87,7 @@ public interface JobJpaRepository extends JpaRepository<JobEntity, UUID> {
             @Param("lastError") String lastError
     );
 
+    @Transactional
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query(value = """
             UPDATE jobs
@@ -104,6 +108,7 @@ public interface JobJpaRepository extends JpaRepository<JobEntity, UUID> {
             @Param("lastError") String lastError
     );
 
+    @Transactional
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query(value = """
             UPDATE jobs
@@ -127,6 +132,7 @@ public interface JobJpaRepository extends JpaRepository<JobEntity, UUID> {
             @Param("lastError") String lastError
     );
 
+    @Transactional
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query(value = """
             UPDATE jobs
@@ -138,6 +144,7 @@ public interface JobJpaRepository extends JpaRepository<JobEntity, UUID> {
             """, nativeQuery = true)
     int promoteWaitingToReady(@Param("id") UUID id);
 
+    @Transactional
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query(value = """
             UPDATE jobs

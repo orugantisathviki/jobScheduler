@@ -23,9 +23,12 @@ import com.scheduler.core.retry.FailureCategory;
 import com.scheduler.core.retry.RetryPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -57,6 +60,7 @@ public class StartupRecoveryService {
     private final JobExecutionEngine engine;
     private final RetryPolicy retryPolicy;
     private final Clock clock;
+    private final TransactionOperations transactionOperations;
 
     public StartupRecoveryService(
             JobJpaRepository jobJpaRepository,
@@ -69,6 +73,59 @@ public class StartupRecoveryService {
             RetryPolicy retryPolicy,
             Clock clock
     ) {
+        this(
+                jobJpaRepository,
+                dependencyJpaRepository,
+                attemptJpaRepository,
+                transitionJpaRepository,
+                configJpaRepository,
+                mapper,
+                engine,
+                retryPolicy,
+                clock,
+                TransactionOperations.withoutTransaction()
+        );
+    }
+
+    @Autowired
+    public StartupRecoveryService(
+            JobJpaRepository jobJpaRepository,
+            JobDependencyJpaRepository dependencyJpaRepository,
+            JobExecutionAttemptJpaRepository attemptJpaRepository,
+            JobTransitionJpaRepository transitionJpaRepository,
+            SchedulerConfigJpaRepository configJpaRepository,
+            JobEntityMapper mapper,
+            JobExecutionEngine engine,
+            RetryPolicy retryPolicy,
+            Clock clock,
+            PlatformTransactionManager transactionManager
+    ) {
+        this(
+                jobJpaRepository,
+                dependencyJpaRepository,
+                attemptJpaRepository,
+                transitionJpaRepository,
+                configJpaRepository,
+                mapper,
+                engine,
+                retryPolicy,
+                clock,
+                new TransactionTemplate(transactionManager)
+        );
+    }
+
+    private StartupRecoveryService(
+            JobJpaRepository jobJpaRepository,
+            JobDependencyJpaRepository dependencyJpaRepository,
+            JobExecutionAttemptJpaRepository attemptJpaRepository,
+            JobTransitionJpaRepository transitionJpaRepository,
+            SchedulerConfigJpaRepository configJpaRepository,
+            JobEntityMapper mapper,
+            JobExecutionEngine engine,
+            RetryPolicy retryPolicy,
+            Clock clock,
+            TransactionOperations transactionOperations
+    ) {
         this.jobJpaRepository = jobJpaRepository;
         this.dependencyJpaRepository = dependencyJpaRepository;
         this.attemptJpaRepository = attemptJpaRepository;
@@ -78,16 +135,29 @@ public class StartupRecoveryService {
         this.engine = engine;
         this.retryPolicy = retryPolicy;
         this.clock = clock;
+        this.transactionOperations = transactionOperations;
     }
 
-    @Transactional
     public RecoveryReport recover() {
+        PreparedRecovery prepared = transactionOperations.execute(status -> recoverDatabaseState());
+        if (prepared == null) {
+            return new RecoveryReport(0, 0, 0, 0);
+        }
+        if (!prepared.domainJobs().isEmpty()) {
+            // Reconstitute into the in-memory engine ONLY AFTER the database recovery transaction has committed,
+            // so any subsequent REQUIRES_NEW promotions or claims see the recovered durable state.
+            engine.restoreJobs(prepared.domainJobs());
+        }
+        return prepared.report();
+    }
+
+    private PreparedRecovery recoverDatabaseState() {
         restoreSchedulerConfig();
 
         List<JobEntity> jobEntities = jobJpaRepository.findAllByDeletedAtIsNullOrderBySubmittedAtDescIdAsc();
         if (jobEntities.isEmpty()) {
             log.info("Startup recovery found no persisted jobs");
-            return new RecoveryReport(0, 0, 0, 0);
+            return new PreparedRecovery(List.of(), new RecoveryReport(0, 0, 0, 0));
         }
 
         Instant now = clock.instant();
@@ -135,11 +205,13 @@ public class StartupRecoveryService {
                 ))
                 .toList();
 
-        engine.restoreJobs(domainJobs);
-
+        RecoveryReport report = new RecoveryReport(domainJobs.size(), recoveredRunning, requeuedRunning, failedRunning);
         log.info("Startup recovery restored {} jobs (interrupted RUNNING={}, requeued={}, failed={})",
                 domainJobs.size(), recoveredRunning, requeuedRunning, failedRunning);
-        return new RecoveryReport(domainJobs.size(), recoveredRunning, requeuedRunning, failedRunning);
+        return new PreparedRecovery(domainJobs, report);
+    }
+
+    private record PreparedRecovery(List<Job> domainJobs, RecoveryReport report) {
     }
 
     private void restoreSchedulerConfig() {

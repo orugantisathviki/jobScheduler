@@ -17,6 +17,7 @@ import com.scheduler.core.model.JobId;
 import com.scheduler.core.model.JobStatus;
 import com.scheduler.core.model.RetryDecision;
 import com.scheduler.core.policy.SchedulingPolicyType;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -69,6 +70,7 @@ class PostgresCrashRecoveryIntegrationTest extends PostgresTestSupport {
     private JdbcTemplate jdbcTemplate;
 
     @BeforeEach
+    @AfterEach
     void cleanDatabase() {
         jdbcTemplate.execute("DELETE FROM job_transitions");
         jdbcTemplate.execute("DELETE FROM job_execution_attempts");
