@@ -29,9 +29,10 @@ out/
 .settings/
 .factorypath
 
-# Node / Frontend (future phases)
+# Node / Frontend
 node_modules/
 dist/
+*.tsbuildinfo
 
 # Environment, local DB config, and secrets
 .env

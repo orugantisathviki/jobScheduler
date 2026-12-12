@@ -8,10 +8,13 @@ The project is organized into decoupled modules so the core scheduling engine re
 
 - **`scheduler-core`**: Pure Java 21 domain model (`Job.reconstitute`), lifecycle state machine, scheduling policies, dependency DAG, worker pool, execution engine, retry manager, and framework-agnostic `JobPersistencePort`.
 - **`scheduler-api`**: Spring Boot 3.4 REST controllers, Spring Security stateless JWT authentication/authorization, service-layer ownership isolation, DTOs, validation, Flyway migrations, JPA/Hibernate PostgreSQL persistence adapter, Micrometer/Actuator observability, and `StartupRecoveryService`.
-- **`scheduler-ui`** *(planned Phase 10+)*: React + Tailwind CSS + Recharts monitoring dashboard.
+- **`scheduler-ui`**: React 18 + TypeScript + Vite + Tailwind CSS + Recharts + Lucide dashboard (`http://localhost:5173`).
 - **`deployment`** *(planned Phases 11–12)*: Docker, Docker Compose, Nginx, and GitHub Actions CI/CD.
 
 ```text
+  scheduler-ui (React + TS + Vite)
+        │  (Bearer JWT over CORS)
+        ▼
   REST Client ──(Bearer JWT)──▶ SecurityFilterChain (Stateless JWT + CORS)
                                       │
                                       ▼
@@ -201,6 +204,48 @@ scrape_configs:
       - targets: ["localhost:8080"]
 ```
 
+### Phase 10: React Frontend Dashboard (`scheduler-ui`)
+- **Frontend Architecture**:
+  - `src/config/env.ts` & `.env.example`: configures backend API origin via `VITE_API_BASE_URL` (default `http://localhost:8080`, matching `scheduler-api` CORS defaults).
+  - `src/types/`: strict TypeScript contracts (`auth.ts`, `job.ts`, `monitoring.ts`, `api.ts`) mapped directly to `scheduler-api` DTOs (`JobResponse`, `CreateJobRequest`, `JobExecutionAttemptResponse`, `MonitoringSummaryResponse`, `WorkersOverviewResponse`, `MonitoringQueueResponse`, `MonitoringMetricsResponse`, `ApiErrorResponse`).
+  - `src/services/`: centralized Axios client (`httpClient.ts`) with Bearer JWT injection, `ApiClientError` error normalization, global `401` session expiration listener (excluding `/api/auth/login` and `/api/auth/register`), `authStorage.ts` (persists JWT metadata without passwords and discards expired sessions), `authService.ts`, `jobService.ts`, and `monitoringService.ts`.
+  - `src/context/AuthContext.tsx` & `src/components/ProtectedRoute.tsx`: manages reactive session state, logout clearing, and role-aware route/navigation gating (`ROLE_USER` vs `ROLE_ADMIN`) while keeping the backend as the security authority.
+  - **Pages**:
+    - `/login`, `/register`: stateless JWT login and `ROLE_USER` registration.
+    - `/dashboard`: real job status counts (`CREATED`/`WAITING` combined, `READY`, `RUNNING`, `COMPLETED`, `FAILED`), Recharts status distribution bar chart, and recent jobs table.
+    - `/jobs`, `/jobs/new`, `/jobs/:id`: filterable (`status`, `jobType`) and paginated (`page`, `size`) job listing, job creation form, retry trigger for failed jobs, confirmation dialogs before destructive cancel/delete actions, safe `lastError`/payload rendering, and execution attempt history table.
+    - `/monitoring` & `/admin` (`ROLE_ADMIN` only): worker utilization cards & per-worker snapshot table (`IDLE`/`BUSY`), ready/waiting queue depth & ordered `ReadyJobQueue` preview, cumulative Micrometer counters, execution/queue-wait duration cards, `/actuator/prometheus` scrape inspector, `/actuator/health` component status, system-wide job visibility (including ownerless legacy jobs), and runtime scheduling policy switcher (`PUT /api/scheduler/policy`).
+
+#### Running Backend + Frontend Locally
+
+1. **Start the Spring Boot backend (`scheduler-api`)**:
+   ```bash
+   # Ensure PostgreSQL is running and environment variables (DB_URL, DB_USERNAME, DB_PASSWORD, JWT_SECRET, etc.) are exported
+   mvn -pl scheduler-api spring-boot:run
+   ```
+2. **Configure and start the React frontend (`scheduler-ui`)**:
+   ```bash
+   cd scheduler-ui
+   cp .env.example .env   # sets VITE_API_BASE_URL=http://localhost:8080
+   npm install
+   npm run dev
+   ```
+   Open `http://localhost:5173`, register/sign in on `/login`, and navigate between User Dashboard, Jobs, and (when authenticated as `ROLE_ADMIN`) Monitoring and Admin Console.
+
+#### Capturing Dashboard Screenshots
+
+With both servers running on `http://localhost:8080` and `http://localhost:5173`:
+1. Sign in as a `ROLE_USER` account, submit a few jobs on `/jobs/new`, and capture `/dashboard` and `/jobs/:id` (showing attempt history).
+2. Sign in as a `ROLE_ADMIN` account (provisioned via `SCHEDULER_BOOTSTRAP_ADMIN_EMAIL` / `SCHEDULER_BOOTSTRAP_ADMIN_PASSWORD`) and capture `/monitoring` (worker utilization, queue sizes, counters, `/actuator/prometheus` view) and `/admin` (policy switcher + legacy ownerless jobs).
+
+#### Verification (`scheduler-ui`)
+
+```bash
+cd scheduler-ui
+npm test          # runs Vitest unit and React Testing Library suites
+npm run build     # runs TypeScript check (tsc -b) and Vite production bundle (dist/)
+```
+
 ### Phase 9: Authentication, Authorization and Job Ownership
 - **Stateless JWT Security (`JwtService`, `JwtAuthenticationFilter`, `SecurityConfig`)**:
   - Uses Spring Security with `SessionCreationPolicy.STATELESS`, CSRF disabled for Bearer-token APIs, strict HS256 (`HmacSHA256`) JWT signing and constant-time verification (`MessageDigest.isEqual`), `alg=HS256`/`typ=JWT`/issuer/expiration validation, and JSON `401`/`403` error handlers.
@@ -270,7 +315,8 @@ export SCHEDULER_BOOTSTRAP_ADMIN_EMAIL=<admin-email>
 export SCHEDULER_BOOTSTRAP_ADMIN_PASSWORD=<strong-admin-password>
 ```
 
-Latest verified test suite (`mvn test` with PostgreSQL 18.7): **141 tests run, 141 passed, 0 failures, 0 skipped** (`scheduler-core`: 117, `scheduler-api`: 24 including 8 live PostgreSQL integration tests).
+Latest verified backend suite (`mvn test` with PostgreSQL 18.7): **141 tests run, 141 passed, 0 failures, 0 skipped** (`scheduler-core`: 117, `scheduler-api`: 24 including 8 live PostgreSQL integration tests).
+Latest verified frontend suite (`npm test` in `scheduler-ui`): **16 tests run, 16 passed, 0 failures** across 4 Vitest suites, plus clean production build (`npm run build`).
 
 ## Verification
 
