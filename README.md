@@ -212,15 +212,39 @@ scrape_configs:
   - `src/context/AuthContext.tsx` & `src/components/ProtectedRoute.tsx`: manages reactive session state, logout clearing, and role-aware route/navigation gating (`ROLE_USER` vs `ROLE_ADMIN`) while keeping the backend as the security authority.
   - **Pages**:
     - `/login`, `/register`: stateless JWT login and `ROLE_USER` registration.
-    - `/dashboard`: real job status counts (`CREATED`/`WAITING` combined, `READY`, `RUNNING`, `COMPLETED`, `FAILED`), Recharts status distribution bar chart, and recent jobs table.
-    - `/jobs`, `/jobs/new`, `/jobs/:id`: filterable (`status`, `jobType`) and paginated (`page`, `size`) job listing, job creation form, retry trigger for failed jobs, confirmation dialogs before destructive cancel/delete actions, safe `lastError`/payload rendering, and execution attempt history table.
+    - `/dashboard`: real database-aggregated counts via `GET /api/jobs/summary` (`totalJobs` + `CREATED`/`WAITING`/`READY`/`RUNNING`/`COMPLETED`/`FAILED`/`CANCELLED`), Recharts status distribution bar chart, and recent jobs slice (`GET /api/jobs/paged?page=0&size=8`).
+    - `/jobs`, `/jobs/new`, `/jobs/:id`: filterable (`status`, `jobType`) and paginated (`GET /api/jobs/paged` envelope with `totalElements`, `totalPages`, `first`, `last`) job listing, job creation form, retry trigger for failed jobs, confirmation dialogs before destructive cancel/delete actions, safe `lastError`/payload rendering, and execution attempt history table.
     - `/monitoring` & `/admin` (`ROLE_ADMIN` only): worker utilization cards & per-worker snapshot table (`IDLE`/`BUSY`), ready/waiting queue depth & ordered `ReadyJobQueue` preview, cumulative Micrometer counters, execution/queue-wait duration cards, `/actuator/prometheus` scrape inspector, `/actuator/health` component status, system-wide job visibility (including ownerless legacy jobs), and runtime scheduling policy switcher (`PUT /api/scheduler/policy`).
+
+#### Dashboard Summary & Pagination Contracts (`Phase 10.1`)
+
+- **`GET /api/jobs/summary`** (`JobSummaryResponse`):
+  - Aggregates active (`deleted_at IS NULL`) jobs by status in PostgreSQL (`GROUP BY j.status`) without loading jobs into Java heap: `{ totalJobs, created, waiting, ready, running, completed, failed, cancelled }`.
+  - `ROLE_USER` receives strictly owner-scoped counts (`owner_id = callerId`). `ROLE_ADMIN` receives system-wide counts including legacy ownerless (`owner_id IS NULL`) jobs.
+- **`GET /api/jobs/paged`** (`PagedResponse<JobResponse>`):
+  - Supports `status`, `jobType`, `page` (default `0`, `>= 0`), and `size` (default `10`, `1..100`) with deterministic `ORDER BY submitted_at DESC, id ASC` sorting and batch hydration (no N+1 queries).
+  - Returns `{ content, page, size, totalElements, totalPages, first, last }`.
+  - Preserves legacy `GET /api/jobs` (plain `JobResponse[]` JSON array) for backwards compatibility.
+
+#### Frontend Bundle & Code Splitting (`Phase 10.1`)
+
+Routes in `src/App.tsx` use `React.lazy(...)` with `<Suspense>` fallbacks, and `vite.config.ts` separates heavy dependencies via `manualChunks`:
+- **Before (Phase 10 single bundle)**: `index-*.js` **`721.01 kB`** (`gzip: 209.63 kB`).
+- **After (Phase 10.1 split build)**: entry `index-*.js` **`75.78 kB`** (`gzip: 27.95 kB`), `vendor-react-*.js` **`181.62 kB`** (`gzip: 59.84 kB`), `vendor-charts-*.js` (**Recharts**, loaded only on `/dashboard` and `/monitoring`) **`395.85 kB`** (`gzip: 108.85 kB`), `vendor-icons-*.js` **`13.82 kB`**, plus lazy route chunks (`3.07 kB`–`10.10 kB`), with zero chunks over 500 kB.
+
+#### JWT Storage Security Review
+
+- **Current storage (`authStorage.ts` / `httpClient.ts` / `AuthContext.tsx`)**: Access JWT metadata (`accessToken`, `expiresAt`, `userId`, `email`, `role` — never passwords) is persisted in `window.localStorage`.
+- **Risk assessment (NOT XSS-proof)**: Because `localStorage` is readable by JavaScript running in the origin, any cross-site scripting (XSS) vulnerability would expose the Bearer JWT for exfiltration. Keep strict CSP, avoid unsafe HTML injection, and never log tokens.
+- **Expiration & revocation**: `AuthContext` schedules proactive logout at `expiresAt`, and `JwtService.verifyAndParse` enforces signature and `exp` server-side on every request. No refresh tokens are issued (`JWT_EXPIRATION_MS`, default 1 hour). Logout clears `localStorage` client-side, and `JwtAuthenticationFilter` trusts stateless JWT claims without a per-request DB check or server-side blocklist — therefore an already-issued token for a disabled account (`enabled=false`) remains valid until `exp` unless server-side revocation is added.
+- **Migrating to `HttpOnly; Secure; SameSite` cookies (future consideration)**: Would require `AuthController` to set `Set-Cookie: HttpOnly; Secure; SameSite=Lax/Strict`, `JwtAuthenticationFilter` to read the auth cookie, re-enabling CSRF protection (e.g. `CookieCsrfTokenRepository`), setting `CorsConfiguration.setAllowCredentials(true)` + Axios `withCredentials: true`, and adding server-side session/token revocation or DB `enabled` checks.
 
 #### Running Backend + Frontend Locally
 
-1. **Start the Spring Boot backend (`scheduler-api`)**:
+1. **Install artifacts locally & start the Spring Boot backend (`scheduler-api`)**:
    ```bash
    # Ensure PostgreSQL is running and environment variables (DB_URL, DB_USERNAME, DB_PASSWORD, JWT_SECRET, etc.) are exported
+   mvn -DskipTests install
    mvn -pl scheduler-api spring-boot:run
    ```
 2. **Configure and start the React frontend (`scheduler-ui`)**:
@@ -238,12 +262,35 @@ With both servers running on `http://localhost:8080` and `http://localhost:5173`
 1. Sign in as a `ROLE_USER` account, submit a few jobs on `/jobs/new`, and capture `/dashboard` and `/jobs/:id` (showing attempt history).
 2. Sign in as a `ROLE_ADMIN` account (provisioned via `SCHEDULER_BOOTSTRAP_ADMIN_EMAIL` / `SCHEDULER_BOOTSTRAP_ADMIN_PASSWORD`) and capture `/monitoring` (worker utilization, queue sizes, counters, `/actuator/prometheus` view) and `/admin` (policy switcher + legacy ownerless jobs).
 
-#### Verification (`scheduler-ui`)
+#### Verification & Playwright E2E (`scheduler-ui`)
 
 ```bash
 cd scheduler-ui
-npm test          # runs Vitest unit and React Testing Library suites
-npm run build     # runs TypeScript check (tsc -b) and Vite production bundle (dist/)
+npm test                       # runs Vitest unit and React Testing Library suites
+npm run build                  # runs TypeScript check (tsc -b) and Vite code-split bundle (dist/)
+npx playwright install chromium
+```
+
+To run real-browser Playwright E2E tests (`e2e/scheduler.spec.ts`) against a running `scheduler-api` (backed by a dedicated PostgreSQL test database such as `job_scheduler_test`) and running frontend dev/preview server:
+
+```bash
+# Terminal 1: Start scheduler-api against test PostgreSQL DB with a provisioned E2E admin account
+export DB_URL=jdbc:postgresql://localhost:5432/job_scheduler_test
+export DB_USERNAME=<your_db_user>
+export DB_PASSWORD=<your_db_password>
+export JWT_SECRET=<at-least-32-byte-random-secret>
+export SCHEDULER_BOOTSTRAP_ADMIN_EMAIL=<e2e-admin-email>
+export SCHEDULER_BOOTSTRAP_ADMIN_PASSWORD=<strong-e2e-admin-password>
+mvn -pl scheduler-api spring-boot:run
+
+# Terminal 2: Start Vite UI and run Playwright
+cd scheduler-ui
+npm run dev
+export E2E_BASE_URL=http://localhost:5173
+export E2E_API_URL=http://localhost:8080
+export E2E_ADMIN_EMAIL=<e2e-admin-email>
+export E2E_ADMIN_PASSWORD=<strong-e2e-admin-password>
+npm run test:e2e
 ```
 
 ### Phase 9: Authentication, Authorization and Job Ownership
@@ -315,8 +362,8 @@ export SCHEDULER_BOOTSTRAP_ADMIN_EMAIL=<admin-email>
 export SCHEDULER_BOOTSTRAP_ADMIN_PASSWORD=<strong-admin-password>
 ```
 
-Latest verified backend suite (`mvn test` with PostgreSQL 18.7): **141 tests run, 141 passed, 0 failures, 0 skipped** (`scheduler-core`: 117, `scheduler-api`: 24 including 8 live PostgreSQL integration tests).
-Latest verified frontend suite (`npm test` in `scheduler-ui`): **16 tests run, 16 passed, 0 failures** across 4 Vitest suites, plus clean production build (`npm run build`).
+Latest verified backend suite (`mvn test` with PostgreSQL 18.7): **144 tests run, 144 passed, 0 failures, 0 skipped** (`scheduler-core`: 117, `scheduler-api`: 27 including 10 live PostgreSQL integration tests).
+Latest verified frontend suite (`npm test` in `scheduler-ui`): **16 tests run, 16 passed, 0 failures** across 4 Vitest suites, plus clean code-split production build (`npm run build`) and **1 Playwright Chromium E2E test passed** covering all 13 live browser scenarios against running `scheduler-api` + PostgreSQL 18.7.
 
 ## Verification
 

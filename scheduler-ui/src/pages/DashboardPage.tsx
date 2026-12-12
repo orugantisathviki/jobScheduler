@@ -17,21 +17,37 @@ import { JobStatusBadge } from '../components/StatusBadge';
 import { useAuth } from '../context/AuthContext';
 import { jobService } from '../services/jobService';
 import { ApiClientError } from '../types/api';
-import type { JobResponse } from '../types/job';
+import type { JobResponse, JobSummaryResponse } from '../types/job';
 import { formatTimestamp } from '../utils/format';
+
+const EMPTY_SUMMARY: JobSummaryResponse = {
+  totalJobs: 0,
+  created: 0,
+  waiting: 0,
+  ready: 0,
+  running: 0,
+  completed: 0,
+  failed: 0,
+  cancelled: 0,
+};
 
 export function DashboardPage() {
   const { isAdmin } = useAuth();
-  const [jobs, setJobs] = useState<JobResponse[]>([]);
+  const [summary, setSummary] = useState<JobSummaryResponse>(EMPTY_SUMMARY);
+  const [recentJobs, setRecentJobs] = useState<JobResponse[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const loadJobs = useCallback(async () => {
+  const loadDashboard = useCallback(async () => {
     setError(null);
     setLoading(true);
     try {
-      const data = await jobService.listJobs();
-      setJobs(data);
+      const [summaryRes, recentRes] = await Promise.all([
+        jobService.getSummary(),
+        jobService.listJobsPaged({ page: 0, size: 8 }),
+      ]);
+      setSummary(summaryRes);
+      setRecentJobs(recentRes.content);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Failed to load dashboard jobs');
     } finally {
@@ -40,58 +56,21 @@ export function DashboardPage() {
   }, []);
 
   useEffect(() => {
-    void loadJobs();
-  }, [loadJobs]);
-
-  const counts = useMemo(() => {
-    const map = {
-      total: jobs.length,
-      ready: 0,
-      waiting: 0,
-      running: 0,
-      completed: 0,
-      failed: 0,
-      cancelled: 0,
-    };
-    for (const job of jobs) {
-      switch (job.status) {
-        case 'READY':
-          map.ready += 1;
-          break;
-        case 'WAITING':
-        case 'CREATED':
-          map.waiting += 1;
-          break;
-        case 'RUNNING':
-          map.running += 1;
-          break;
-        case 'COMPLETED':
-          map.completed += 1;
-          break;
-        case 'FAILED':
-          map.failed += 1;
-          break;
-        case 'CANCELLED':
-          map.cancelled += 1;
-          break;
-      }
-    }
-    return map;
-  }, [jobs]);
+    void loadDashboard();
+  }, [loadDashboard]);
 
   const chartData = useMemo(
     () => [
-      { status: 'Ready', count: counts.ready },
-      { status: 'Waiting', count: counts.waiting },
-      { status: 'Running', count: counts.running },
-      { status: 'Completed', count: counts.completed },
-      { status: 'Failed', count: counts.failed },
-      { status: 'Cancelled', count: counts.cancelled },
+      { status: 'Created', count: summary.created },
+      { status: 'Waiting', count: summary.waiting },
+      { status: 'Ready', count: summary.ready },
+      { status: 'Running', count: summary.running },
+      { status: 'Completed', count: summary.completed },
+      { status: 'Failed', count: summary.failed },
+      { status: 'Cancelled', count: summary.cancelled },
     ],
-    [counts]
+    [summary]
   );
-
-  const recentJobs = useMemo(() => jobs.slice(0, 8), [jobs]);
 
   return (
     <div className="space-y-6">
@@ -102,15 +81,15 @@ export function DashboardPage() {
           </h1>
           <p className="text-sm text-slate-500">
             {isAdmin
-              ? 'Showing all jobs visible to your administrator account.'
-              : 'Showing counts and recent executions for your own jobs.'}
+              ? 'Aggregated database totals across all users and legacy ownerless jobs.'
+              : 'Aggregated database totals and recent executions for your own jobs.'}
           </p>
         </div>
 
         <div className="flex items-center gap-2.5">
           <button
             type="button"
-            onClick={() => void loadJobs()}
+            onClick={() => void loadDashboard()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -129,22 +108,33 @@ export function DashboardPage() {
       {error && <ErrorBanner message={error} />}
 
       {loading ? (
-        <LoadingState message="Fetching jobs from scheduler backend…" />
+        <LoadingState message="Fetching aggregated statistics from scheduler backend…" />
       ) : (
         <>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            <StatCard label="Total Submitted Jobs" value={counts.total} icon={Layers} />
-            <StatCard label="Ready Jobs" value={counts.ready} icon={Clock} tone="info" />
-            <StatCard label="Waiting Jobs" value={counts.waiting} icon={Timer} tone="warning" />
-            <StatCard label="Running Jobs" value={counts.running} icon={PlayCircle} tone="info" />
-            <StatCard label="Completed Jobs" value={counts.completed} icon={CheckCircle2} tone="success" />
-            <StatCard label="Failed Jobs" value={counts.failed} icon={XCircle} tone="danger" />
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <StatCard label="Total Submitted Jobs" value={summary.totalJobs} icon={Layers} />
+            <StatCard
+              label="Created"
+              value={summary.created}
+              icon={Clock}
+            />
+            <StatCard
+              label="Waiting"
+              value={summary.waiting}
+              icon={Timer}
+              tone="warning"
+            />
+            <StatCard label="Ready" value={summary.ready} icon={Clock} tone="info" />
+            <StatCard label="Running" value={summary.running} icon={PlayCircle} tone="info" />
+            <StatCard label="Completed" value={summary.completed} icon={CheckCircle2} tone="success" />
+            <StatCard label="Failed" value={summary.failed} icon={XCircle} tone="danger" />
+            <StatCard label="Cancelled" value={summary.cancelled} icon={XCircle} />
           </div>
 
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
             <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2">
               <h2 className="text-sm font-semibold text-slate-900">Job Status Distribution</h2>
-              <p className="mt-0.5 text-xs text-slate-500">Live breakdown from persisted/visible jobs</p>
+              <p className="mt-0.5 text-xs text-slate-500">Live PostgreSQL counts by lifecycle status</p>
               <div className="mt-4 h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={chartData} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>

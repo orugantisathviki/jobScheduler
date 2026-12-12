@@ -33,6 +33,9 @@ out/
 node_modules/
 dist/
 *.tsbuildinfo
+scheduler-ui/test-results/
+scheduler-ui/playwright-report/
+scheduler-ui/blob-report/
 
 # Environment, local DB config, and secrets
 .env

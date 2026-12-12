@@ -27,6 +27,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.util.Collection;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -182,15 +183,21 @@ public class PostgresJobRepository implements JobRepository {
     @Override
     @Transactional(readOnly = true)
     public List<Job> findAll(JobStatus statusFilter, String jobTypeFilter) {
-        return findFilteredPage(statusFilter, jobTypeFilter, null, Pageable.unpaged());
+        return fetchFilteredPage(statusFilter, jobTypeFilter, null, Pageable.unpaged()).content();
     }
 
     @Override
     @Transactional(readOnly = true)
     public List<Job> findAll(JobStatus statusFilter, String jobTypeFilter, int page, int size) {
+        return findAllPaged(statusFilter, jobTypeFilter, page, size).content();
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public PagedJobs findAllPaged(JobStatus statusFilter, String jobTypeFilter, int page, int size) {
         Sort sort = Sort.by(Sort.Order.desc("submittedAt"), Sort.Order.asc("id"));
         PageRequest pageRequest = PageRequest.of(Math.max(0, page), Math.max(1, size), sort);
-        return findFilteredPage(statusFilter, jobTypeFilter, null, pageRequest);
+        return fetchFilteredPage(statusFilter, jobTypeFilter, null, pageRequest);
     }
 
     @Override
@@ -199,21 +206,72 @@ public class PostgresJobRepository implements JobRepository {
         if (ownerId == null) {
             return List.of();
         }
-        return findFilteredPage(statusFilter, jobTypeFilter, ownerId, Pageable.unpaged());
+        return fetchFilteredPage(statusFilter, jobTypeFilter, ownerId, Pageable.unpaged()).content();
     }
 
     @Override
     @Transactional(readOnly = true)
     public List<Job> findAllForOwner(JobStatus statusFilter, String jobTypeFilter, UUID ownerId, int page, int size) {
-        if (ownerId == null) {
-            return List.of();
-        }
-        Sort sort = Sort.by(Sort.Order.desc("submittedAt"), Sort.Order.asc("id"));
-        PageRequest pageRequest = PageRequest.of(Math.max(0, page), Math.max(1, size), sort);
-        return findFilteredPage(statusFilter, jobTypeFilter, ownerId, pageRequest);
+        return findAllPagedForOwner(statusFilter, jobTypeFilter, ownerId, page, size).content();
     }
 
-    private List<Job> findFilteredPage(JobStatus statusFilter, String jobTypeFilter, UUID ownerId, Pageable pageable) {
+    @Override
+    @Transactional(readOnly = true)
+    public PagedJobs findAllPagedForOwner(
+            JobStatus statusFilter,
+            String jobTypeFilter,
+            UUID ownerId,
+            int page,
+            int size
+    ) {
+        int safePage = Math.max(0, page);
+        int safeSize = Math.max(1, size);
+        if (ownerId == null) {
+            return new PagedJobs(List.of(), safePage, safeSize, 0L, 0, safePage == 0, true);
+        }
+        Sort sort = Sort.by(Sort.Order.desc("submittedAt"), Sort.Order.asc("id"));
+        PageRequest pageRequest = PageRequest.of(safePage, safeSize, sort);
+        return fetchFilteredPage(statusFilter, jobTypeFilter, ownerId, pageRequest);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public JobStatusSummary summarizeByStatus() {
+        return toStatusSummary(jobJpaRepository.countByStatusSystemWide());
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public JobStatusSummary summarizeByStatusForOwner(UUID ownerId) {
+        if (ownerId == null) {
+            return JobStatusSummary.empty();
+        }
+        return toStatusSummary(jobJpaRepository.countByStatusForOwner(ownerId));
+    }
+
+    private static JobStatusSummary toStatusSummary(List<JobJpaRepository.StatusCountProjection> rows) {
+        EnumMap<JobStatus, Long> counts = new EnumMap<>(JobStatus.class);
+        long total = 0L;
+        for (JobJpaRepository.StatusCountProjection row : rows) {
+            if (row.getStatus() != null) {
+                long count = Math.max(0L, row.getCount());
+                counts.put(row.getStatus(), count);
+                total += count;
+            }
+        }
+        return new JobStatusSummary(
+                total,
+                counts.getOrDefault(JobStatus.CREATED, 0L),
+                counts.getOrDefault(JobStatus.WAITING, 0L),
+                counts.getOrDefault(JobStatus.READY, 0L),
+                counts.getOrDefault(JobStatus.RUNNING, 0L),
+                counts.getOrDefault(JobStatus.COMPLETED, 0L),
+                counts.getOrDefault(JobStatus.FAILED, 0L),
+                counts.getOrDefault(JobStatus.CANCELLED, 0L)
+        );
+    }
+
+    private PagedJobs fetchFilteredPage(JobStatus statusFilter, String jobTypeFilter, UUID ownerId, Pageable pageable) {
         String normalizedType = (jobTypeFilter == null || jobTypeFilter.isBlank()) ? null : jobTypeFilter.trim();
         Pageable effectivePageable = pageable.isPaged()
                 ? pageable
@@ -244,7 +302,15 @@ public class PostgresJobRepository implements JobRepository {
         }
         List<JobEntity> entities = pageResult.getContent();
         if (entities.isEmpty()) {
-            return List.of();
+            return new PagedJobs(
+                    List.of(),
+                    effectivePageable.getPageNumber(),
+                    effectivePageable.getPageSize(),
+                    pageResult.getTotalElements(),
+                    pageResult.getTotalPages(),
+                    pageResult.isFirst(),
+                    pageResult.isLast()
+            );
         }
 
         List<UUID> jobIds = entities.stream().map(JobEntity::getId).toList();
@@ -260,7 +326,7 @@ public class PostgresJobRepository implements JobRepository {
                 .stream()
                 .collect(Collectors.groupingBy(JobExecutionAttemptEntity::getJobId));
 
-        return entities.stream()
+        List<Job> domainJobs = entities.stream()
                 .map(entity -> mapper.toDomainJob(
                         entity,
                         depsByJob.getOrDefault(entity.getId(), List.of()),
@@ -268,6 +334,15 @@ public class PostgresJobRepository implements JobRepository {
                         attemptsByJob.getOrDefault(entity.getId(), List.of())
                 ))
                 .toList();
+        return new PagedJobs(
+                domainJobs,
+                effectivePageable.getPageNumber(),
+                effectivePageable.getPageSize(),
+                pageResult.getTotalElements(),
+                pageResult.getTotalPages(),
+                pageResult.isFirst(),
+                pageResult.isLast()
+        );
     }
 
     @Override

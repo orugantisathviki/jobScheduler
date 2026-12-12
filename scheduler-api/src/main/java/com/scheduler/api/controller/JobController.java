@@ -4,6 +4,8 @@ import com.scheduler.api.dto.CreateJobRequest;
 import com.scheduler.api.dto.JobActionRequest;
 import com.scheduler.api.dto.JobExecutionAttemptResponse;
 import com.scheduler.api.dto.JobResponse;
+import com.scheduler.api.dto.JobSummaryResponse;
+import com.scheduler.api.dto.PagedResponse;
 import com.scheduler.api.dto.UpdateJobRequest;
 import com.scheduler.api.service.JobSchedulerService;
 import com.scheduler.core.model.JobStatus;
@@ -55,6 +57,21 @@ public class JobController {
             @RequestParam(value = "size", required = false) Integer size
     ) {
         return ResponseEntity.ok(jobSchedulerService.listJobs(status, jobType, page, size));
+    }
+
+    @GetMapping("/paged")
+    public ResponseEntity<PagedResponse<JobResponse>> listJobsPaged(
+            @RequestParam(value = "status", required = false) JobStatus status,
+            @RequestParam(value = "jobType", required = false) String jobType,
+            @RequestParam(value = "page", defaultValue = "0") int page,
+            @RequestParam(value = "size", defaultValue = "10") int size
+    ) {
+        return ResponseEntity.ok(jobSchedulerService.listJobsPaged(status, jobType, page, size));
+    }
+
+    @GetMapping("/summary")
+    public ResponseEntity<JobSummaryResponse> getJobSummary() {
+        return ResponseEntity.ok(jobSchedulerService.getJobSummary());
     }
 
     @GetMapping("/{id}")

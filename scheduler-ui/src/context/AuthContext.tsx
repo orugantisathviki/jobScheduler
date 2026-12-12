@@ -14,6 +14,7 @@ interface AuthContextValue {
   isAuthenticated: boolean;
   isAdmin: boolean;
   sessionNotice: string | null;
+  suppressReturnRedirect: boolean;
   login: (credentials: LoginRequest) => Promise<AuthSession>;
   register: (payload: RegisterRequest) => Promise<RegisterResponse>;
   logout: (notice?: string | null) => void;
@@ -25,11 +26,13 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<AuthSession | null>(() => loadStoredSession());
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [suppressReturnRedirect, setSuppressReturnRedirect] = useState(false);
 
   const logout = useCallback((notice: string | null = null) => {
     clearStoredSession();
     setSession(null);
     setSessionNotice(notice);
+    setSuppressReturnRedirect(notice === null);
   }, []);
 
   const clearNotice = useCallback(() => {
@@ -74,6 +77,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     saveStoredSession(nextSession);
     setSession(nextSession);
     setSessionNotice(null);
+    setSuppressReturnRedirect(false);
     return nextSession;
   }, []);
 
@@ -87,12 +91,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       isAuthenticated: session !== null && !isSessionExpired(session),
       isAdmin: session?.role === 'ROLE_ADMIN',
       sessionNotice,
+      suppressReturnRedirect,
       login,
       register,
       logout,
       clearNotice,
     }),
-    [session, sessionNotice, login, register, logout, clearNotice]
+    [session, sessionNotice, suppressReturnRedirect, login, register, logout, clearNotice]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

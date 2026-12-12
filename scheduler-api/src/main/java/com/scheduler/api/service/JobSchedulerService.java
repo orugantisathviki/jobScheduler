@@ -5,6 +5,8 @@ import com.scheduler.api.config.SchedulerProperties;
 import com.scheduler.api.dto.CreateJobRequest;
 import com.scheduler.api.dto.JobExecutionAttemptResponse;
 import com.scheduler.api.dto.JobResponse;
+import com.scheduler.api.dto.JobSummaryResponse;
+import com.scheduler.api.dto.PagedResponse;
 import com.scheduler.api.dto.QueueSnapshotResponse;
 import com.scheduler.api.dto.SchedulerMetricsResponse;
 import com.scheduler.api.dto.SwitchPolicyRequest;
@@ -135,6 +137,54 @@ public class JobSchedulerService {
         return ownedJobs.stream()
                 .map(job -> JobResponse.from(job, currentUser.userId()))
                 .toList();
+    }
+
+    public PagedResponse<JobResponse> listJobsPaged(JobStatus status, String jobType, int page, int size) {
+        if (page < 0) {
+            throw new IllegalArgumentException("Page index must be zero or positive");
+        }
+        if (size < 1 || size > 100) {
+            throw new IllegalArgumentException("Page size must be between 1 and 100");
+        }
+
+        AuthenticatedUser currentUser = currentUserProvider.requireCurrentUser();
+        if (currentUser.isAdmin()) {
+            JobRepository.PagedJobs paged = jobRepository.findAllPaged(status, jobType, page, size);
+            List<JobId> ids = paged.content().stream().map(Job::getId).toList();
+            Map<JobId, UUID> ownerIds = jobRepository.findOwnerIds(ids);
+            List<JobResponse> content = paged.content().stream()
+                    .map(job -> JobResponse.from(job, ownerIds.get(job.getId())))
+                    .toList();
+            return new PagedResponse<>(
+                    content, paged.page(), paged.size(), paged.totalElements(), paged.totalPages(),
+                    paged.first(), paged.last());
+        }
+
+        JobRepository.PagedJobs paged = jobRepository.findAllPagedForOwner(
+                status, jobType, currentUser.userId(), page, size);
+        List<JobResponse> content = paged.content().stream()
+                .map(job -> JobResponse.from(job, currentUser.userId()))
+                .toList();
+        return new PagedResponse<>(
+                content, paged.page(), paged.size(), paged.totalElements(), paged.totalPages(),
+                paged.first(), paged.last());
+    }
+
+    public JobSummaryResponse getJobSummary() {
+        AuthenticatedUser currentUser = currentUserProvider.requireCurrentUser();
+        JobRepository.JobStatusSummary summary = currentUser.isAdmin()
+                ? jobRepository.summarizeByStatus()
+                : jobRepository.summarizeByStatusForOwner(currentUser.userId());
+        return new JobSummaryResponse(
+                summary.totalJobs(),
+                summary.created(),
+                summary.waiting(),
+                summary.ready(),
+                summary.running(),
+                summary.completed(),
+                summary.failed(),
+                summary.cancelled()
+        );
     }
 
     public JobResponse getJob(UUID rawJobId) {

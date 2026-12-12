@@ -6,7 +6,7 @@ import { EmptyState, ErrorBanner, LoadingState } from '../components/StateBanner
 import { JobStatusBadge } from '../components/StatusBadge';
 import { jobService } from '../services/jobService';
 import { ApiClientError } from '../types/api';
-import type { JobResponse, JobStatus } from '../types/job';
+import type { JobResponse, JobStatus, PagedResponse } from '../types/job';
 import { formatTimestamp } from '../utils/format';
 
 const STATUS_OPTIONS: Array<JobStatus | ''> = [
@@ -22,8 +22,18 @@ const STATUS_OPTIONS: Array<JobStatus | ''> = [
 
 const PAGE_SIZE = 10;
 
+const EMPTY_PAGE: PagedResponse<JobResponse> = {
+  content: [],
+  page: 0,
+  size: PAGE_SIZE,
+  totalElements: 0,
+  totalPages: 0,
+  first: true,
+  last: true,
+};
+
 export function JobsPage() {
-  const [jobs, setJobs] = useState<JobResponse[]>([]);
+  const [pageData, setPageData] = useState<PagedResponse<JobResponse>>(EMPTY_PAGE);
   const [statusFilter, setStatusFilter] = useState<JobStatus | ''>('');
   const [jobTypeFilter, setJobTypeFilter] = useState('');
   const [page, setPage] = useState(0);
@@ -40,19 +50,21 @@ export function JobsPage() {
     setLoading(true);
     setError(null);
     try {
-      const items = await jobService.listJobs({
+      const response = await jobService.listJobsPaged({
         status: statusFilter,
         jobType: jobTypeFilter,
         page,
         size: PAGE_SIZE,
       });
-      setJobs(items);
+      setPageData(response);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Failed to load jobs');
     } finally {
       setLoading(false);
     }
   }, [statusFilter, jobTypeFilter, page]);
+
+  const jobs = pageData.content;
 
   useEffect(() => {
     void loadJobs();
@@ -260,11 +272,14 @@ export function JobsPage() {
           </div>
 
           <div className="flex items-center justify-between border-t border-slate-200 px-4 py-3 text-xs text-slate-600">
-            <span>Page {page + 1}</span>
+            <span>
+              Page {pageData.page + 1} of {Math.max(1, pageData.totalPages)} · {pageData.totalElements}{' '}
+              total jobs
+            </span>
             <div className="flex gap-2">
               <button
                 type="button"
-                disabled={page === 0}
+                disabled={pageData.first}
                 onClick={() => setPage((p) => Math.max(0, p - 1))}
                 className="rounded-md border border-slate-300 px-3 py-1 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
               >
@@ -272,7 +287,7 @@ export function JobsPage() {
               </button>
               <button
                 type="button"
-                disabled={jobs.length < PAGE_SIZE}
+                disabled={pageData.last}
                 onClick={() => setPage((p) => p + 1)}
                 className="rounded-md border border-slate-300 px-3 py-1 font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
               >

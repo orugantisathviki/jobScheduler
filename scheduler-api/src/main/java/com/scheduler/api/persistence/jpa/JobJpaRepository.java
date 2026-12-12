@@ -20,6 +20,29 @@ import java.util.UUID;
  */
 public interface JobJpaRepository extends JpaRepository<JobEntity, UUID> {
 
+    interface StatusCountProjection {
+        JobStatus getStatus();
+
+        long getCount();
+    }
+
+    @Query("""
+            SELECT j.status AS status, COUNT(j) AS count
+            FROM JobEntity j
+            WHERE j.deletedAt IS NULL
+            GROUP BY j.status
+            """)
+    List<StatusCountProjection> countByStatusSystemWide();
+
+    @Query("""
+            SELECT j.status AS status, COUNT(j) AS count
+            FROM JobEntity j
+            WHERE j.deletedAt IS NULL
+              AND j.ownerId = :ownerId
+            GROUP BY j.status
+            """)
+    List<StatusCountProjection> countByStatusForOwner(@Param("ownerId") UUID ownerId);
+
     Optional<JobEntity> findByIdAndDeletedAtIsNull(UUID id);
 
     Optional<JobEntity> findByIdAndOwnerIdAndDeletedAtIsNull(UUID id, UUID ownerId);

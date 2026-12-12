@@ -57,10 +57,28 @@ describe('Authentication and role-aware routing', () => {
       email: USER_SESSION.email,
       role: 'ROLE_USER',
     });
-    vi.spyOn(jobService, 'listJobs').mockResolvedValue([]);
+    vi.spyOn(jobService, 'getSummary').mockResolvedValue({
+      totalJobs: 0,
+      created: 0,
+      waiting: 0,
+      ready: 0,
+      running: 0,
+      completed: 0,
+      failed: 0,
+      cancelled: 0,
+    });
+    vi.spyOn(jobService, 'listJobsPaged').mockResolvedValue({
+      content: [],
+      page: 0,
+      size: 8,
+      totalElements: 0,
+      totalPages: 0,
+      first: true,
+      last: true,
+    });
 
     renderApp(['/login']);
-    await user.type(screen.getByLabelText('Email address'), 'user@example.com');
+    await user.type(await screen.findByLabelText('Email address'), 'user@example.com');
     await user.type(screen.getByLabelText('Password'), 'Password123');
     await user.click(screen.getByRole('button', { name: 'Sign in' }));
 
@@ -83,7 +101,7 @@ describe('Authentication and role-aware routing', () => {
     });
 
     renderApp(['/register']);
-    expect(screen.getByText(/Standard accounts receive ROLE_USER access/i)).toBeInTheDocument();
+    expect(await screen.findByText(/Standard accounts receive ROLE_USER access/i)).toBeInTheDocument();
 
     await user.type(screen.getByLabelText('Email address'), 'newuser@example.com');
     await user.type(screen.getByLabelText('Password'), 'SecurePass1');
@@ -94,7 +112,25 @@ describe('Authentication and role-aware routing', () => {
 
   it('hides Monitoring and Admin Console from ROLE_USER and blocks direct navigation', async () => {
     saveStoredSession(USER_SESSION);
-    vi.spyOn(jobService, 'listJobs').mockResolvedValue([]);
+    vi.spyOn(jobService, 'getSummary').mockResolvedValue({
+      totalJobs: 0,
+      created: 0,
+      waiting: 0,
+      ready: 0,
+      running: 0,
+      completed: 0,
+      failed: 0,
+      cancelled: 0,
+    });
+    vi.spyOn(jobService, 'listJobsPaged').mockResolvedValue({
+      content: [],
+      page: 0,
+      size: 8,
+      totalElements: 0,
+      totalPages: 0,
+      first: true,
+      last: true,
+    });
 
     renderApp(['/monitoring']);
 
@@ -106,7 +142,25 @@ describe('Authentication and role-aware routing', () => {
   it('displays Monitoring and Admin Console navigation for ROLE_ADMIN and supports logout', async () => {
     const user = userEvent.setup();
     saveStoredSession(ADMIN_SESSION);
-    vi.spyOn(jobService, 'listJobs').mockResolvedValue([]);
+    vi.spyOn(jobService, 'getSummary').mockResolvedValue({
+      totalJobs: 0,
+      created: 0,
+      waiting: 0,
+      ready: 0,
+      running: 0,
+      completed: 0,
+      failed: 0,
+      cancelled: 0,
+    });
+    vi.spyOn(jobService, 'listJobsPaged').mockResolvedValue({
+      content: [],
+      page: 0,
+      size: 8,
+      totalElements: 0,
+      totalPages: 0,
+      first: true,
+      last: true,
+    });
     vi.spyOn(monitoringService, 'getSummary').mockResolvedValue({
       capturedAt: new Date().toISOString(),
       activePolicy: 'HYBRID',

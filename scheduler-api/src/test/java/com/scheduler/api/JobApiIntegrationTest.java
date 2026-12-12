@@ -366,4 +366,29 @@ class JobApiIntegrationTest {
         blockerReleaseLatch.countDown();
         awaitJobStatus(id2, "COMPLETED");
     }
+
+    @Test
+    void shouldReturnAccurateSummaryAndPagedEnvelopeInMemoryMode() throws Exception {
+        for (int i = 0; i < 3; i++) {
+            mockMvc.perform(post("/api/jobs")
+                            .header(HttpHeaders.AUTHORIZATION, adminBearer())
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"name\":\"mem-job-" + i + "\",\"jobType\":\"NOOP\"}"))
+                    .andExpect(status().isCreated());
+        }
+
+        mockMvc.perform(get("/api/jobs/summary")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalJobs").value(3));
+
+        mockMvc.perform(get("/api/jobs/paged?page=0&size=2")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content.length()").value(2))
+                .andExpect(jsonPath("$.totalElements").value(3))
+                .andExpect(jsonPath("$.totalPages").value(2))
+                .andExpect(jsonPath("$.first").value(true))
+                .andExpect(jsonPath("$.last").value(false));
+    }
 }

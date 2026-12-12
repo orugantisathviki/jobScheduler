@@ -66,3 +66,24 @@ export interface JobExecutionAttemptResponse {
   retryDecision: RetryDecision;
   nextRetryAt: string | null;
 }
+
+export interface JobSummaryResponse {
+  totalJobs: number;
+  created: number;
+  waiting: number;
+  ready: number;
+  running: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+}
+
+export interface PagedResponse<T> {
+  content: T[];
+  page: number;
+  size: number;
+  totalElements: number;
+  totalPages: number;
+  first: boolean;
+  last: boolean;
+}

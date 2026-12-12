@@ -3,11 +3,17 @@ import { Link, Navigate, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 
 export function ProtectedRoute({ requireAdmin = false }: { requireAdmin?: boolean }) {
-  const { isAuthenticated, isAdmin } = useAuth();
+  const { isAuthenticated, isAdmin, suppressReturnRedirect } = useAuth();
   const location = useLocation();
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+    return (
+      <Navigate
+        to="/login"
+        replace
+        state={suppressReturnRedirect ? undefined : { from: location.pathname }}
+      />
+    );
   }
 
   if (requireAdmin && !isAdmin) {

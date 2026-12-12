@@ -9,6 +9,7 @@ import org.springframework.stereotype.Repository;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -117,6 +118,41 @@ public class InMemoryJobRepository implements JobRepository {
                 .sorted(Comparator.comparing(Job::getSubmittedAt).reversed()
                         .thenComparing(job -> job.getId().value()))
                 .toList();
+    }
+
+    @Override
+    public JobStatusSummary summarizeByStatus() {
+        return aggregate(store.values());
+    }
+
+    @Override
+    public JobStatusSummary summarizeByStatusForOwner(UUID ownerId) {
+        if (ownerId == null) {
+            return JobStatusSummary.empty();
+        }
+        return aggregate(store.values().stream()
+                .filter(job -> Objects.equals(ownerId, owners.get(job.getId())))
+                .toList());
+    }
+
+    private static JobStatusSummary aggregate(Collection<Job> jobs) {
+        EnumMap<JobStatus, Long> counts = new EnumMap<>(JobStatus.class);
+        long total = 0L;
+        for (Job job : jobs) {
+            JobStatus status = job.getStatus();
+            counts.merge(status, 1L, Long::sum);
+            total++;
+        }
+        return new JobStatusSummary(
+                total,
+                counts.getOrDefault(JobStatus.CREATED, 0L),
+                counts.getOrDefault(JobStatus.WAITING, 0L),
+                counts.getOrDefault(JobStatus.READY, 0L),
+                counts.getOrDefault(JobStatus.RUNNING, 0L),
+                counts.getOrDefault(JobStatus.COMPLETED, 0L),
+                counts.getOrDefault(JobStatus.FAILED, 0L),
+                counts.getOrDefault(JobStatus.CANCELLED, 0L)
+        );
     }
 
     @Override

@@ -115,21 +115,48 @@ describe('User dashboard and job management', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders job status counts and recent jobs on the user dashboard', async () => {
-    vi.spyOn(jobService, 'listJobs').mockResolvedValue(SAMPLE_JOBS);
+  it('renders backend summary totals (beyond the recent slice) and recent jobs on the user dashboard', async () => {
+    vi.spyOn(jobService, 'getSummary').mockResolvedValue({
+      totalJobs: 27,
+      created: 1,
+      waiting: 2,
+      ready: 4,
+      running: 3,
+      completed: 12,
+      failed: 3,
+      cancelled: 2,
+    });
+    vi.spyOn(jobService, 'listJobsPaged').mockResolvedValue({
+      content: SAMPLE_JOBS,
+      page: 0,
+      size: 8,
+      totalElements: 27,
+      totalPages: 4,
+      first: true,
+      last: false,
+    });
 
     renderApp(['/dashboard']);
 
     expect(await screen.findByText('My Job Dashboard')).toBeInTheDocument();
-    expect(screen.getByText('Total Submitted Jobs')).toBeInTheDocument();
-    expect(screen.getByText('3')).toBeInTheDocument();
+    expect(await screen.findByText('Total Submitted Jobs')).toBeInTheDocument();
+    expect(screen.getByText('27')).toBeInTheDocument();
+    expect(screen.getByText('12')).toBeInTheDocument();
     expect(screen.getByText('nightly-etl')).toBeInTheDocument();
     expect(screen.getByText('daily-invoice')).toBeInTheDocument();
   });
 
-  it('supports retrying a failed job and requires confirmation before cancelling a job', async () => {
+  it('supports retrying a failed job, confirmed cancellation, and paginated job navigation', async () => {
     const user = userEvent.setup();
-    vi.spyOn(jobService, 'listJobs').mockResolvedValue(SAMPLE_JOBS);
+    const pagedSpy = vi.spyOn(jobService, 'listJobsPaged').mockResolvedValue({
+      content: SAMPLE_JOBS,
+      page: 0,
+      size: 10,
+      totalElements: 13,
+      totalPages: 2,
+      first: true,
+      last: false,
+    });
     const retrySpy = vi.spyOn(jobService, 'retryJob').mockResolvedValue({
       ...SAMPLE_JOBS[0],
       status: 'READY',
@@ -142,6 +169,15 @@ describe('User dashboard and job management', () => {
     renderApp(['/jobs']);
 
     expect(await screen.findByText('nightly-etl')).toBeInTheDocument();
+    expect(screen.getByText('Page 1 of 2 · 13 total jobs')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Previous' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Next' })).toBeEnabled();
+
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => {
+      expect(pagedSpy).toHaveBeenCalledWith(expect.objectContaining({ page: 1, size: 10 }));
+    });
+
     await user.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => {
       expect(retrySpy).toHaveBeenCalledWith(SAMPLE_JOBS[0].id, { reason: 'Retried via UI' });
@@ -166,7 +202,7 @@ describe('User dashboard and job management', () => {
 
     renderApp(['/jobs/new']);
 
-    await user.type(screen.getByLabelText('Job Name'), 'queued-cleanup');
+    await user.type(await screen.findByLabelText('Job Name'), 'queued-cleanup');
     await user.click(screen.getByRole('button', { name: 'Submit Job' }));
 
     await waitFor(() => {
