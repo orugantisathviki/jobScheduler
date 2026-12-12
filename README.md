@@ -7,20 +7,22 @@ A production-inspired, modular monolithic background job scheduling platform bui
 The project is organized into decoupled modules so the core scheduling engine remains completely independent of Spring Boot, JPA, and web frameworks:
 
 - **`scheduler-core`**: Pure Java 21 domain model (`Job.reconstitute`), lifecycle state machine, scheduling policies, dependency DAG, worker pool, execution engine, retry manager, and framework-agnostic `JobPersistencePort`.
-- **`scheduler-api`**: Spring Boot 3.4 REST controllers, service layer, DTOs, validation, Flyway migrations, JPA/Hibernate PostgreSQL persistence adapter, and `StartupRecoveryService`.
-- **`scheduler-ui`** *(planned Phase 9)*: React + Tailwind CSS + Recharts monitoring dashboard.
-- **`security`** *(planned Phase 8)*: Authentication and role-based authorization boundaries.
+- **`scheduler-api`**: Spring Boot 3.4 REST controllers, Spring Security stateless JWT authentication/authorization, service-layer ownership isolation, DTOs, validation, Flyway migrations, JPA/Hibernate PostgreSQL persistence adapter, Micrometer/Actuator observability, and `StartupRecoveryService`.
+- **`scheduler-ui`** *(planned Phase 10+)*: React + Tailwind CSS + Recharts monitoring dashboard.
 - **`deployment`** *(planned Phases 11–12)*: Docker, Docker Compose, Nginx, and GitHub Actions CI/CD.
 
 ```text
-  REST Client ──▶ scheduler-api (Controllers, DTOs, Validation, @Transactional)
-                        │
-                        ├──▶ scheduler-core (Pure Java 21 Engine, DAG, PriorityQueue, WorkerPool)
-                        │          ▲ (JobPersistencePort)
-                        └──▶ JpaJobPersistenceAdapter + PostgresJobRepository + StartupRecoveryService
-                                   │
-                                   ▼
-                             PostgreSQL (Flyway V1__init_schema.sql)
+  REST Client ──(Bearer JWT)──▶ SecurityFilterChain (Stateless JWT + CORS)
+                                      │
+                                      ▼
+                               scheduler-api (Auth, Ownership Service, DTOs, Validation)
+                                      │
+                                      ├──▶ scheduler-core (Pure Java 21 Engine, DAG, PriorityQueue, WorkerPool)
+                                      │          ▲ (JobPersistencePort)
+                                      └──▶ JpaJobPersistenceAdapter + PostgresJobRepository + StartupRecoveryService
+                                                 │
+                                                 ▼
+                                           PostgreSQL (Flyway V1 + V2 migrations)
 ```
 
 ## Completed Phases
@@ -199,16 +201,76 @@ scrape_configs:
       - targets: ["localhost:8080"]
 ```
 
+### Phase 9: Authentication, Authorization and Job Ownership
+- **Stateless JWT Security (`JwtService`, `JwtAuthenticationFilter`, `SecurityConfig`)**:
+  - Uses Spring Security with `SessionCreationPolicy.STATELESS`, CSRF disabled for Bearer-token APIs, strict HS256 (`HmacSHA256`) JWT signing and constant-time verification (`MessageDigest.isEqual`), `alg=HS256`/`typ=JWT`/issuer/expiration validation, and JSON `401`/`403` error handlers.
+  - Signing secret is supplied exclusively via `JWT_SECRET` (validated fail-fast at startup for presence, non-placeholder value, and `>= 32` byte length). Tokens and passwords are never logged.
+  - Explicit origin-based CORS (`SCHEDULER_CORS_ALLOWED_ORIGINS`); wildcard `*` origins are rejected at startup.
+- **User & Role Model (`V2__users_and_job_ownership.sql`)**:
+  - Adds `users` table (`id UUID PK`, `email VARCHAR(320) UNIQUE`, `password_hash`, `role IN ('ROLE_USER','ROLE_ADMIN')`, `enabled`, `created_at`, `updated_at`) and nullable `jobs.owner_id` FK (`REFERENCES users(id) ON DELETE RESTRICT`, indexed for active jobs).
+  - Existing ownerless rows (`owner_id IS NULL`) and prior execution/transition audit records are preserved unmodified during migration.
+- **Authentication & Provisioning (`AuthService`, `AuthController`, `AdminBootstrapRunner`)**:
+  - `POST /api/auth/register`: trims/lowercases email, validates password complexity (8–128 chars with upper, lower, and digit), BCrypt-hashes password, enforces uniqueness (`409 Conflict`), and hardcodes `ROLE_USER` (ignoring any role supplied by public callers).
+  - `POST /api/auth/login`: verifies BCrypt hash with timing-equalized failure handling and returns identical `401 Unauthorized` (`"Invalid credentials"`) without leaking account existence.
+  - Administrator accounts have no public registration path and no hardcoded default credentials; explicit `SCHEDULER_BOOTSTRAP_ADMIN_EMAIL` + `SCHEDULER_BOOTSTRAP_ADMIN_PASSWORD` provisions a new `ROLE_ADMIN` without ever promoting existing `ROLE_USER` accounts.
+- **Job Ownership & IDOR Prevention (`JobSchedulerService`, `PostgresJobRepository`, `InMemoryJobRepository`)**:
+  - Ownership is enforced inside service and repository queries (`findByIdForOwner`, `findAllForOwner`, `areAllOwnedBy`):
+    - `ROLE_USER`: can create own jobs and list/read/update/delete/retry/cancel/view attempts **only** for owned jobs. Cross-user job operations and legacy ownerless jobs return uniform `404 Not Found` (avoiding UUID existence oracles); cross-user dependency references fail with a uniform dependency error.
+    - `ROLE_ADMIN`: can manage all jobs (including legacy ownerless jobs), `/api/scheduler/**`, `/api/scheduler/monitoring/**`, `/actuator/info`, `/actuator/metrics/**`, and `/actuator/prometheus`.
+    - `GET /actuator/health` remains public with minimal non-sensitive status (`show-details: never`).
+
+#### Authentication & Role Matrix
+
+| Route | Anonymous | `ROLE_USER` | `ROLE_ADMIN` |
+|---|---|---|---|
+| `POST /api/auth/register`, `POST /api/auth/login` | Allowed | Allowed | Allowed |
+| `GET /actuator/health` | Allowed (status only) | Allowed (status only) | Allowed (status only) |
+| `/api/jobs/**` | `401` | Own jobs only (`404` otherwise) | All jobs (including legacy) |
+| `/api/scheduler/**`, `/api/scheduler/monitoring/**` | `401` | `403` | Allowed |
+| `/actuator/info`, `/actuator/metrics/**`, `/actuator/prometheus` | `401` | `403` | Allowed |
+
+#### Registration & Login Examples
+
+```bash
+# Register (always assigns ROLE_USER)
+curl -X POST http://localhost:8080/api/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"email":"operator@example.com","password":"<your-strong-password>"}'
+
+# Login to obtain Bearer JWT
+curl -X POST http://localhost:8080/api/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"email":"operator@example.com","password":"<your-strong-password>"}'
+
+# Submit a job as the authenticated user
+curl -X POST http://localhost:8080/api/jobs \
+  -H "Authorization: Bearer <jwt-token>" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"sample-job","jobType":"NOOP"}'
+```
+
 ## Configuration (Environment Variables)
 
-Never commit database credentials. Configure PostgreSQL via environment variables:
+Never commit database credentials, JWT secrets, or admin passwords. Configure via environment variables:
 
 ```bash
 export DB_URL=jdbc:postgresql://localhost:5432/job_scheduler
 export DB_USERNAME=<your_db_user>
 export DB_PASSWORD=<your_db_password>
 export SCHEDULER_PERSISTENCE_ENABLED=true
+
+# Phase 9 JWT & Security
+export JWT_SECRET=<at-least-32-byte-random-secret>
+export JWT_EXPIRATION_MS=3600000
+export JWT_ISSUER=job-scheduler-api
+export SCHEDULER_CORS_ALLOWED_ORIGINS=http://localhost:3000,http://localhost:5173
+
+# Optional initial admin bootstrap (creates only if email does not exist; never auto-promotes)
+export SCHEDULER_BOOTSTRAP_ADMIN_EMAIL=<admin-email>
+export SCHEDULER_BOOTSTRAP_ADMIN_PASSWORD=<strong-admin-password>
 ```
+
+Latest verified test suite (`mvn test` with PostgreSQL 18.7): **141 tests run, 141 passed, 0 failures, 0 skipped** (`scheduler-core`: 117, `scheduler-api`: 24 including 8 live PostgreSQL integration tests).
 
 ## Verification
 

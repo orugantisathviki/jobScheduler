@@ -88,6 +88,9 @@ public class JobEntity {
     @Column(name = "deleted_at")
     private Instant deletedAt;
 
+    @Column(name = "owner_id", updatable = false)
+    private UUID ownerId;
+
     public UUID getId() {
         return id;
     }
@@ -262,5 +265,13 @@ public class JobEntity {
 
     public void setDeletedAt(Instant deletedAt) {
         this.deletedAt = deletedAt;
+    }
+
+    public UUID getOwnerId() {
+        return ownerId;
+    }
+
+    public void setOwnerId(UUID ownerId) {
+        this.ownerId = ownerId;
     }
 }

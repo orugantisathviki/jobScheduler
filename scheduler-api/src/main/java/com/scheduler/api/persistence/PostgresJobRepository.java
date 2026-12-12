@@ -26,6 +26,8 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -64,11 +66,18 @@ public class PostgresJobRepository implements JobRepository {
     @Override
     @Transactional
     public Job save(Job job) {
+        return save(job, null);
+    }
+
+    @Override
+    @Transactional
+    public Job save(Job job, UUID ownerId) {
         UUID jobId = job.getId().value();
         Optional<JobEntity> existingOpt = jobJpaRepository.findByIdAndDeletedAtIsNull(jobId);
 
         if (existingOpt.isEmpty()) {
             JobEntity created = mapper.toNewEntity(job);
+            created.setOwnerId(ownerId);
             jobJpaRepository.saveAndFlush(created);
 
             List<JobDependencyEntity> deps = mapper.toDependencyEntities(job);
@@ -112,19 +121,68 @@ public class PostgresJobRepository implements JobRepository {
     public Optional<Job> findById(JobId id) {
         UUID jobId = id.value();
         Optional<JobEntity> entityOpt = jobJpaRepository.findByIdAndDeletedAtIsNull(jobId);
-        if (entityOpt.isEmpty()) {
+        return entityOpt.map(entity -> hydrateSingle(jobId, entity));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Optional<Job> findByIdForOwner(JobId id, UUID ownerId) {
+        if (ownerId == null) {
             return Optional.empty();
         }
+        UUID jobId = id.value();
+        Optional<JobEntity> entityOpt = jobJpaRepository.findByIdAndOwnerIdAndDeletedAtIsNull(jobId, ownerId);
+        return entityOpt.map(entity -> hydrateSingle(jobId, entity));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Optional<UUID> findOwnerId(JobId id) {
+        return jobJpaRepository.findByIdAndDeletedAtIsNull(id.value())
+                .map(JobEntity::getOwnerId);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Map<JobId, UUID> findOwnerIds(Collection<JobId> ids) {
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        List<UUID> rawIds = ids.stream().map(JobId::value).toList();
+        Map<JobId, UUID> result = new HashMap<>();
+        for (JobEntity entity : jobJpaRepository.findAllById(rawIds)) {
+            if (entity.getDeletedAt() == null && entity.getOwnerId() != null) {
+                result.put(new JobId(entity.getId()), entity.getOwnerId());
+            }
+        }
+        return result;
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public boolean areAllOwnedBy(Collection<JobId> ids, UUID ownerId) {
+        if (ids.isEmpty()) {
+            return true;
+        }
+        if (ownerId == null) {
+            return false;
+        }
+        List<UUID> distinctIds = ids.stream().map(JobId::value).distinct().toList();
+        long ownedCount = jobJpaRepository.countByIdInAndOwnerIdAndDeletedAtIsNull(distinctIds, ownerId);
+        return ownedCount == distinctIds.size();
+    }
+
+    private Job hydrateSingle(UUID jobId, JobEntity entity) {
         List<JobDependencyEntity> deps = dependencyJpaRepository.findByIdJobId(jobId);
         List<JobTransitionEntity> transitions = transitionJpaRepository.findByJobIdOrderByOccurredAtAscIdAsc(jobId);
         List<JobExecutionAttemptEntity> attempts = attemptJpaRepository.findByJobIdOrderByAttemptNumberAsc(jobId);
-        return Optional.of(mapper.toDomainJob(entityOpt.get(), deps, transitions, attempts));
+        return mapper.toDomainJob(entity, deps, transitions, attempts);
     }
 
     @Override
     @Transactional(readOnly = true)
     public List<Job> findAll(JobStatus statusFilter, String jobTypeFilter) {
-        return findFilteredPage(statusFilter, jobTypeFilter, Pageable.unpaged());
+        return findFilteredPage(statusFilter, jobTypeFilter, null, Pageable.unpaged());
     }
 
     @Override
@@ -132,16 +190,49 @@ public class PostgresJobRepository implements JobRepository {
     public List<Job> findAll(JobStatus statusFilter, String jobTypeFilter, int page, int size) {
         Sort sort = Sort.by(Sort.Order.desc("submittedAt"), Sort.Order.asc("id"));
         PageRequest pageRequest = PageRequest.of(Math.max(0, page), Math.max(1, size), sort);
-        return findFilteredPage(statusFilter, jobTypeFilter, pageRequest);
+        return findFilteredPage(statusFilter, jobTypeFilter, null, pageRequest);
     }
 
-    private List<Job> findFilteredPage(JobStatus statusFilter, String jobTypeFilter, Pageable pageable) {
+    @Override
+    @Transactional(readOnly = true)
+    public List<Job> findAllForOwner(JobStatus statusFilter, String jobTypeFilter, UUID ownerId) {
+        if (ownerId == null) {
+            return List.of();
+        }
+        return findFilteredPage(statusFilter, jobTypeFilter, ownerId, Pageable.unpaged());
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<Job> findAllForOwner(JobStatus statusFilter, String jobTypeFilter, UUID ownerId, int page, int size) {
+        if (ownerId == null) {
+            return List.of();
+        }
+        Sort sort = Sort.by(Sort.Order.desc("submittedAt"), Sort.Order.asc("id"));
+        PageRequest pageRequest = PageRequest.of(Math.max(0, page), Math.max(1, size), sort);
+        return findFilteredPage(statusFilter, jobTypeFilter, ownerId, pageRequest);
+    }
+
+    private List<Job> findFilteredPage(JobStatus statusFilter, String jobTypeFilter, UUID ownerId, Pageable pageable) {
         String normalizedType = (jobTypeFilter == null || jobTypeFilter.isBlank()) ? null : jobTypeFilter.trim();
         Pageable effectivePageable = pageable.isPaged()
                 ? pageable
                 : PageRequest.of(0, 1000, Sort.by(Sort.Order.desc("submittedAt"), Sort.Order.asc("id")));
         Page<JobEntity> pageResult;
-        if (statusFilter != null && normalizedType != null) {
+        if (ownerId != null) {
+            if (statusFilter != null && normalizedType != null) {
+                pageResult = jobJpaRepository.findByDeletedAtIsNullAndOwnerIdAndStatusAndJobTypeIgnoreCase(
+                        ownerId, statusFilter, normalizedType, effectivePageable);
+            } else if (statusFilter != null) {
+                pageResult = jobJpaRepository.findByDeletedAtIsNullAndOwnerIdAndStatus(
+                        ownerId, statusFilter, effectivePageable);
+            } else if (normalizedType != null) {
+                pageResult = jobJpaRepository.findByDeletedAtIsNullAndOwnerIdAndJobTypeIgnoreCase(
+                        ownerId, normalizedType, effectivePageable);
+            } else {
+                pageResult = jobJpaRepository.findByDeletedAtIsNullAndOwnerId(ownerId, effectivePageable);
+            }
+        } else if (statusFilter != null && normalizedType != null) {
             pageResult = jobJpaRepository.findByDeletedAtIsNullAndStatusAndJobTypeIgnoreCase(
                     statusFilter, normalizedType, effectivePageable);
         } else if (statusFilter != null) {

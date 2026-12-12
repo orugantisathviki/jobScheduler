@@ -13,6 +13,7 @@ import java.util.UUID;
  */
 public record JobResponse(
         UUID id,
+        UUID ownerId,
         String name,
         String jobType,
         String payload,
@@ -31,9 +32,14 @@ public record JobResponse(
         String lastError
 ) {
     public static JobResponse from(Job job) {
+        return from(job, null);
+    }
+
+    public static JobResponse from(Job job, UUID ownerId) {
         Job.JobSnapshot snap = job.snapshot();
         return new JobResponse(
                 snap.id().value(),
+                ownerId,
                 snap.name(),
                 snap.jobType(),
                 job.getPayload(),

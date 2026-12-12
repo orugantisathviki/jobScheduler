@@ -15,6 +15,9 @@ import com.scheduler.api.exception.JobConflictException;
 import com.scheduler.api.exception.JobNotFoundException;
 import com.scheduler.api.persistence.JpaJobPersistenceAdapter;
 import com.scheduler.api.repository.JobRepository;
+import com.scheduler.api.security.AuthenticatedUser;
+import com.scheduler.api.security.CurrentUserProvider;
+import com.scheduler.core.exception.InvalidDependencyException;
 import com.scheduler.core.execution.JobExecutionEngine;
 import com.scheduler.core.model.Job;
 import com.scheduler.core.model.JobId;
@@ -30,17 +33,20 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
 /**
- * Service layer coordinating REST operations, validation, persistence, and {@link JobExecutionEngine}.
+ * Service layer coordinating REST operations, validation, ownership authorization, persistence,
+ * and {@link JobExecutionEngine}.
  */
 @Service
 public class JobSchedulerService {
 
     private final JobExecutionEngine engine;
     private final JobRepository jobRepository;
+    private final CurrentUserProvider currentUserProvider;
     private final Clock clock;
     private final SchedulerProperties properties;
     private final ObjectProvider<JpaJobPersistenceAdapter> persistenceAdapterProvider;
@@ -48,18 +54,21 @@ public class JobSchedulerService {
     public JobSchedulerService(
             JobExecutionEngine engine,
             JobRepository jobRepository,
+            CurrentUserProvider currentUserProvider,
             Clock clock,
             SchedulerProperties properties,
             ObjectProvider<JpaJobPersistenceAdapter> persistenceAdapterProvider
     ) {
         this.engine = Objects.requireNonNull(engine, "engine must not be null");
         this.jobRepository = Objects.requireNonNull(jobRepository, "jobRepository must not be null");
+        this.currentUserProvider = Objects.requireNonNull(currentUserProvider, "currentUserProvider must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
         this.properties = Objects.requireNonNull(properties, "properties must not be null");
         this.persistenceAdapterProvider = persistenceAdapterProvider;
     }
 
     public JobResponse createJob(CreateJobRequest request) {
+        AuthenticatedUser currentUser = currentUserProvider.requireCurrentUser();
         Instant now = clock.instant();
         Job.Builder builder = Job.builder(request.name().trim(), request.jobType().trim())
                 .submittedAt(now);
@@ -85,34 +94,60 @@ public class JobSchedulerService {
         if (request.timeoutMs() != null) {
             builder.timeout(Duration.ofMillis(request.timeoutMs()));
         }
-        if (request.dependencyIds() != null) {
-            for (UUID depUuid : request.dependencyIds()) {
-                builder.addDependency(new JobId(depUuid));
+        if (request.dependencyIds() != null && !request.dependencyIds().isEmpty()) {
+            List<JobId> requestedDeps = request.dependencyIds().stream()
+                    .distinct()
+                    .map(JobId::new)
+                    .toList();
+            if (!currentUser.isAdmin() && !jobRepository.areAllOwnedBy(requestedDeps, currentUser.userId())) {
+                // Uniform error avoids leaking whether unowned dependency UUIDs exist for other accounts.
+                throw new InvalidDependencyException(
+                        "One or more prerequisite jobs were not found or are not accessible");
+            }
+            for (JobId depId : requestedDeps) {
+                builder.addDependency(depId);
             }
         }
 
         Job job = builder.build();
-        engine.submit(job, jobRepository::save);
-        return JobResponse.from(job);
+        UUID ownerId = currentUser.userId();
+        engine.submit(job, j -> jobRepository.save(j, ownerId));
+        return JobResponse.from(job, ownerId);
     }
 
     public List<JobResponse> listJobs(JobStatus status, String jobType, Integer page, Integer size) {
-        List<Job> jobs = (page != null || size != null)
-                ? jobRepository.findAll(status, jobType, page != null ? page : 0, size != null ? size : 50)
-                : jobRepository.findAll(status, jobType);
-        return jobs.stream()
-                .map(JobResponse::from)
+        AuthenticatedUser currentUser = currentUserProvider.requireCurrentUser();
+        if (currentUser.isAdmin()) {
+            List<Job> jobs = (page != null || size != null)
+                    ? jobRepository.findAll(status, jobType, page != null ? page : 0, size != null ? size : 50)
+                    : jobRepository.findAll(status, jobType);
+            List<JobId> ids = jobs.stream().map(Job::getId).toList();
+            Map<JobId, UUID> ownerIds = jobRepository.findOwnerIds(ids);
+            return jobs.stream()
+                    .map(job -> JobResponse.from(job, ownerIds.get(job.getId())))
+                    .toList();
+        }
+
+        List<Job> ownedJobs = (page != null || size != null)
+                ? jobRepository.findAllForOwner(
+                        status, jobType, currentUser.userId(), page != null ? page : 0, size != null ? size : 50)
+                : jobRepository.findAllForOwner(status, jobType, currentUser.userId());
+        return ownedJobs.stream()
+                .map(job -> JobResponse.from(job, currentUser.userId()))
                 .toList();
     }
 
     public JobResponse getJob(UUID rawJobId) {
-        Job job = findRequiredJob(new JobId(rawJobId));
-        return JobResponse.from(job);
+        AuthenticatedUser currentUser = currentUserProvider.requireCurrentUser();
+        JobId jobId = new JobId(rawJobId);
+        Job job = findAccessibleJob(jobId, currentUser);
+        return JobResponse.from(job, resolveResponseOwnerId(jobId, currentUser));
     }
 
     public JobResponse updateJob(UUID rawJobId, UpdateJobRequest request) {
+        AuthenticatedUser currentUser = currentUserProvider.requireCurrentUser();
         JobId jobId = new JobId(rawJobId);
-        Job job = findRequiredJob(jobId);
+        Job job = findAccessibleJob(jobId, currentUser);
 
         Instant scheduledAt = request.scheduledAt() != null ? request.scheduledAt() : job.getScheduledAt();
         job.updatePendingConfiguration(
@@ -132,12 +167,13 @@ public class JobSchedulerService {
             engine.triggerScheduleCheck();
         }
         jobRepository.save(job);
-        return JobResponse.from(job);
+        return JobResponse.from(job, resolveResponseOwnerId(jobId, currentUser));
     }
 
     public void deleteJob(UUID rawJobId) {
+        AuthenticatedUser currentUser = currentUserProvider.requireCurrentUser();
         JobId jobId = new JobId(rawJobId);
-        Job job = findRequiredJob(jobId);
+        Job job = findAccessibleJob(jobId, currentUser);
         if (job.getStatus() == JobStatus.RUNNING) {
             throw new JobConflictException("Cannot delete a running job; cancel it first: " + jobId);
         }
@@ -150,28 +186,31 @@ public class JobSchedulerService {
     }
 
     public JobResponse retryJob(UUID rawJobId, String reason) {
+        AuthenticatedUser currentUser = currentUserProvider.requireCurrentUser();
         JobId jobId = new JobId(rawJobId);
-        findRequiredJob(jobId);
+        findAccessibleJob(jobId, currentUser);
         engine.retryJob(jobId, reason, jobRepository::saveAfterTransition);
-        Job job = findRequiredJob(jobId);
-        return JobResponse.from(job);
+        Job job = findAccessibleJob(jobId, currentUser);
+        return JobResponse.from(job, resolveResponseOwnerId(jobId, currentUser));
     }
 
     public JobResponse cancelJob(UUID rawJobId, String reason) {
+        AuthenticatedUser currentUser = currentUserProvider.requireCurrentUser();
         JobId jobId = new JobId(rawJobId);
-        Job job = findRequiredJob(jobId);
+        Job job = findAccessibleJob(jobId, currentUser);
         boolean cancelled = engine.cancel(jobId, reason);
         if (!cancelled) {
             throw new JobConflictException(
                     "Job %s cannot be cancelled from terminal status %s".formatted(jobId, job.getStatus()));
         }
-        return JobResponse.from(job);
+        return JobResponse.from(job, resolveResponseOwnerId(jobId, currentUser));
     }
 
     public List<JobExecutionAttemptResponse> getJobExecutions(UUID rawJobId) {
+        AuthenticatedUser currentUser = currentUserProvider.requireCurrentUser();
         JobId jobId = new JobId(rawJobId);
-        findRequiredJob(jobId);
-        return engine.executionHistory(jobId).stream()
+        Job job = findAccessibleJob(jobId, currentUser);
+        return job.getExecutionAttempts().stream()
                 .map(JobExecutionAttemptResponse::from)
                 .toList();
     }
@@ -301,9 +340,22 @@ public class JobSchedulerService {
                 || request.deadlineWindowMs() != null;
     }
 
-    private Job findRequiredJob(JobId jobId) {
-        return engine.findJob(jobId)
-                .or(() -> jobRepository.findById(jobId))
+    private Job findAccessibleJob(JobId jobId, AuthenticatedUser currentUser) {
+        if (currentUser.isAdmin()) {
+            return engine.findJob(jobId)
+                    .or(() -> jobRepository.findById(jobId))
+                    .orElseThrow(() -> new JobNotFoundException(jobId));
+        }
+        // Always enforce repository-level ownership BEFORE exposing live engine state.
+        Job ownedJob = jobRepository.findByIdForOwner(jobId, currentUser.userId())
                 .orElseThrow(() -> new JobNotFoundException(jobId));
+        return engine.findJob(jobId).orElse(ownedJob);
+    }
+
+    private UUID resolveResponseOwnerId(JobId jobId, AuthenticatedUser currentUser) {
+        if (currentUser.isAdmin()) {
+            return jobRepository.findOwnerId(jobId).orElse(null);
+        }
+        return currentUser.userId();
     }
 }

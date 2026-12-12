@@ -22,6 +22,10 @@ public interface JobJpaRepository extends JpaRepository<JobEntity, UUID> {
 
     Optional<JobEntity> findByIdAndDeletedAtIsNull(UUID id);
 
+    Optional<JobEntity> findByIdAndOwnerIdAndDeletedAtIsNull(UUID id, UUID ownerId);
+
+    long countByIdInAndOwnerIdAndDeletedAtIsNull(List<UUID> ids, UUID ownerId);
+
     List<JobEntity> findAllByDeletedAtIsNullOrderBySubmittedAtDescIdAsc();
 
     Page<JobEntity> findByDeletedAtIsNull(Pageable pageable);
@@ -31,6 +35,23 @@ public interface JobJpaRepository extends JpaRepository<JobEntity, UUID> {
     Page<JobEntity> findByDeletedAtIsNullAndJobTypeIgnoreCase(String jobType, Pageable pageable);
 
     Page<JobEntity> findByDeletedAtIsNullAndStatusAndJobTypeIgnoreCase(
+            JobStatus status,
+            String jobType,
+            Pageable pageable
+    );
+
+    Page<JobEntity> findByDeletedAtIsNullAndOwnerId(UUID ownerId, Pageable pageable);
+
+    Page<JobEntity> findByDeletedAtIsNullAndOwnerIdAndStatus(UUID ownerId, JobStatus status, Pageable pageable);
+
+    Page<JobEntity> findByDeletedAtIsNullAndOwnerIdAndJobTypeIgnoreCase(
+            UUID ownerId,
+            String jobType,
+            Pageable pageable
+    );
+
+    Page<JobEntity> findByDeletedAtIsNullAndOwnerIdAndStatusAndJobTypeIgnoreCase(
+            UUID ownerId,
             JobStatus status,
             String jobType,
             Pageable pageable

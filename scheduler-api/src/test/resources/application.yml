@@ -17,6 +17,13 @@ scheduler:
     max-delay-ms: 500
     multiplier: 2.0
     jitter-factor: 0.0
+  security:
+    jwt:
+      secret: ${TEST_JWT_SECRET:test-only-ephemeral-jwt-signing-secret-minimum-32-bytes-long}
+      expiration-ms: 3600000
+      issuer: job-scheduler-api-test
+    cors:
+      allowed-origins: http://localhost:3000
 
 management:
   endpoints:

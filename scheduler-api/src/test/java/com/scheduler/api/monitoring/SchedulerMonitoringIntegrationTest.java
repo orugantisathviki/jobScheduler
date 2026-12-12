@@ -2,6 +2,9 @@ package com.scheduler.api.monitoring;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.scheduler.api.security.AuthenticatedUser;
+import com.scheduler.api.security.JwtService;
+import com.scheduler.api.security.UserRole;
 import com.scheduler.core.execution.JobHandlerRegistry;
 import io.micrometer.core.instrument.Meter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -12,11 +15,13 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -96,6 +101,20 @@ class SchedulerMonitoringIntegrationTest {
     @Autowired
     private CountDownLatch barrierRelease;
 
+    @Autowired
+    private JwtService jwtService;
+
+    private String adminBearer;
+
+    private String adminAuth() {
+        if (adminBearer == null) {
+            adminBearer = "Bearer " + jwtService.issueToken(
+                    new AuthenticatedUser(UUID.randomUUID(), "monitor-admin@test.local", UserRole.ROLE_ADMIN)
+            ).token();
+        }
+        return adminBearer;
+    }
+
     private String submitJobJson(String name, String jobType, int maxRetries, long timeoutMs, String dependencyId)
             throws Exception {
         String deps = dependencyId == null ? "[]" : "[\"" + dependencyId + "\"]";
@@ -112,6 +131,7 @@ class SchedulerMonitoringIntegrationTest {
                 """.formatted(name, jobType, maxRetries, timeoutMs, deps);
 
         MvcResult res = mockMvc.perform(post("/api/jobs")
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body))
                 .andExpect(status().isCreated())
@@ -122,7 +142,8 @@ class SchedulerMonitoringIntegrationTest {
     private void awaitStatus(String jobId, String expected) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
         while (System.nanoTime() < deadline) {
-            MvcResult res = mockMvc.perform(get("/api/jobs/{id}", jobId))
+            MvcResult res = mockMvc.perform(get("/api/jobs/{id}", jobId)
+                            .header(HttpHeaders.AUTHORIZATION, adminAuth()))
                     .andExpect(status().isOk())
                     .andReturn();
             if (expected.equals(objectMapper.readTree(res.getResponse().getContentAsString()).get("status").asText())) {
@@ -141,13 +162,15 @@ class SchedulerMonitoringIntegrationTest {
         // Dependent child enters WAITING while parent occupies 1 of 2 worker slots
         String childId = submitJobJson("waiting-child", "NOOP", 0, 5000, parentId);
 
-        mockMvc.perform(get("/api/scheduler/monitoring/workers"))
+        mockMvc.perform(get("/api/scheduler/monitoring/workers")
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalWorkers").value(2))
                 .andExpect(jsonPath("$.activeWorkers").value(1))
                 .andExpect(jsonPath("$.availableWorkers").value(1));
 
-        mockMvc.perform(get("/api/scheduler/monitoring/queue"))
+        mockMvc.perform(get("/api/scheduler/monitoring/queue")
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.waitingQueueSize").value(1))
                 .andExpect(jsonPath("$.readyQueueSize").value(0));
@@ -199,7 +222,8 @@ class SchedulerMonitoringIntegrationTest {
         }
 
         // Verify monitoring DTOs
-        mockMvc.perform(get("/api/scheduler/monitoring/summary"))
+        mockMvc.perform(get("/api/scheduler/monitoring/summary")
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.engineRunning").value(true))
                 .andExpect(jsonPath("$.cumulative.submittedJobs").value(5))
@@ -211,7 +235,8 @@ class SchedulerMonitoringIntegrationTest {
                 .andExpect(jsonPath("$.current.availableWorkers").value(2))
                 .andExpect(jsonPath("$.current.totalWorkers").value(2));
 
-        mockMvc.perform(get("/api/scheduler/monitoring/metrics"))
+        mockMvc.perform(get("/api/scheduler/monitoring/metrics")
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.cumulative.submittedJobs").value(5))
                 .andExpect(jsonPath("$.cumulative.executionAttemptsRecorded").value(6))
@@ -222,6 +247,7 @@ class SchedulerMonitoringIntegrationTest {
     @Test
     void actuatorEndpointsShouldExposeHealthInfoMetricsAndPrometheusWithoutSensitiveEndpoints() throws Exception {
         mockMvc.perform(post("/api/jobs")
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
@@ -239,28 +265,34 @@ class SchedulerMonitoringIntegrationTest {
         JsonNode healthJson = objectMapper.readTree(healthRes.getResponse().getContentAsString());
         assertThat(healthJson.path("components").path("scheduler").has("details")).isFalse();
 
-        mockMvc.perform(get("/actuator/info"))
+        mockMvc.perform(get("/actuator/info")
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.application.deploymentScope").value("single-instance"));
 
-        mockMvc.perform(get("/actuator/metrics"))
+        mockMvc.perform(get("/actuator/metrics")
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.names").isArray());
 
-        mockMvc.perform(get("/actuator/metrics/scheduler.jobs.submitted"))
+        mockMvc.perform(get("/actuator/metrics/scheduler.jobs.submitted")
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.measurements[0].value").value(1.0));
 
-        mockMvc.perform(get("/actuator/prometheus"))
+        mockMvc.perform(get("/actuator/prometheus")
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth()))
                 .andExpect(status().isOk())
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("scheduler_jobs_submitted_total")))
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("scheduler_workers_active")))
                 .andExpect(content().string(org.hamcrest.Matchers.containsString("scheduler_workers ")));
 
-        // Sensitive endpoints remain unexposed (404)
-        mockMvc.perform(get("/actuator/env"))
+        // Sensitive endpoints remain unexposed (404 even for ROLE_ADMIN)
+        mockMvc.perform(get("/actuator/env")
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth()))
                 .andExpect(status().isNotFound());
-        mockMvc.perform(get("/actuator/configprops"))
+        mockMvc.perform(get("/actuator/configprops")
+                        .header(HttpHeaders.AUTHORIZATION, adminAuth()))
                 .andExpect(status().isNotFound());
     }
 }

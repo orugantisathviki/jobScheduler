@@ -2,6 +2,9 @@ package com.scheduler.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.scheduler.api.security.AuthenticatedUser;
+import com.scheduler.api.security.JwtService;
+import com.scheduler.api.security.UserRole;
 import com.scheduler.core.execution.JobHandlerRegistry;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -9,6 +12,7 @@ import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMock
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.web.servlet.MockMvc;
@@ -76,10 +80,25 @@ class JobApiIntegrationTest {
     @Autowired
     private CountDownLatch blockerReleaseLatch;
 
+    @Autowired
+    private JwtService jwtService;
+
+    private String adminToken;
+
+    private String adminBearer() {
+        if (adminToken == null) {
+            adminToken = "Bearer " + jwtService.issueToken(
+                    new AuthenticatedUser(UUID.randomUUID(), "api-admin@test.local", UserRole.ROLE_ADMIN)
+            ).token();
+        }
+        return adminToken;
+    }
+
     private String awaitJobStatus(String jobId, String expectedStatus) throws Exception {
         long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
         while (System.nanoTime() < deadlineNanos) {
-            MvcResult res = mockMvc.perform(get("/api/jobs/{id}", jobId))
+            MvcResult res = mockMvc.perform(get("/api/jobs/{id}", jobId)
+                            .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                     .andExpect(status().isOk())
                     .andReturn();
             JsonNode node = objectMapper.readTree(res.getResponse().getContentAsString());
@@ -106,6 +125,7 @@ class JobApiIntegrationTest {
                 """;
 
         MvcResult createdResult = mockMvc.perform(post("/api/jobs")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body))
                 .andExpect(status().isCreated())
@@ -117,12 +137,14 @@ class JobApiIntegrationTest {
         String id = objectMapper.readTree(createdResult.getResponse().getContentAsString()).get("id").asText();
         awaitJobStatus(id, "COMPLETED");
 
-        mockMvc.perform(get("/api/jobs").param("status", "COMPLETED").param("jobType", "NOOP"))
+        mockMvc.perform(get("/api/jobs").param("status", "COMPLETED").param("jobType", "NOOP")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].id").value(id))
                 .andExpect(jsonPath("$[0].status").value("COMPLETED"));
 
-        mockMvc.perform(get("/api/jobs/{id}/executions", id))
+        mockMvc.perform(get("/api/jobs/{id}/executions", id)
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(1))
                 .andExpect(jsonPath("$[0].attemptNumber").value(1))
@@ -141,6 +163,7 @@ class JobApiIntegrationTest {
                 """;
 
         mockMvc.perform(post("/api/jobs")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(invalidBody))
                 .andExpect(status().isBadRequest())
@@ -157,14 +180,17 @@ class JobApiIntegrationTest {
                 """.formatted(UUID.randomUUID());
 
         mockMvc.perform(post("/api/jobs")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(missingDepBody))
                 .andExpect(status().isBadRequest());
 
-        mockMvc.perform(get("/api/jobs/{id}", UUID.randomUUID()))
+        mockMvc.perform(get("/api/jobs/{id}", UUID.randomUUID())
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isNotFound());
 
-        mockMvc.perform(get("/api/jobs/not-a-uuid"))
+        mockMvc.perform(get("/api/jobs/not-a-uuid")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isBadRequest());
     }
 
@@ -181,6 +207,7 @@ class JobApiIntegrationTest {
                 """.formatted(futureSchedule);
 
         MvcResult createdResult = mockMvc.perform(post("/api/jobs")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(createBody))
                 .andExpect(status().isCreated())
@@ -202,6 +229,7 @@ class JobApiIntegrationTest {
                 """.formatted(futureSchedule.plusSeconds(60));
 
         mockMvc.perform(put("/api/jobs/{id}", id)
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(updateBody))
                 .andExpect(status().isOk())
@@ -209,10 +237,12 @@ class JobApiIntegrationTest {
                 .andExpect(jsonPath("$.priority").value(9))
                 .andExpect(jsonPath("$.maxRetries").value(2));
 
-        mockMvc.perform(delete("/api/jobs/{id}", id))
+        mockMvc.perform(delete("/api/jobs/{id}", id)
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isNoContent());
 
-        mockMvc.perform(get("/api/jobs/{id}", id))
+        mockMvc.perform(get("/api/jobs/{id}", id)
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isNotFound());
     }
 
@@ -227,6 +257,7 @@ class JobApiIntegrationTest {
                 """;
 
         MvcResult res = mockMvc.perform(post("/api/jobs")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(createBody))
                 .andExpect(status().isCreated())
@@ -236,17 +267,20 @@ class JobApiIntegrationTest {
         awaitJobStatus(id, "FAILED");
 
         mockMvc.perform(post("/api/jobs/{id}/retry", id)
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"reason\":\"Operator retry\"}"))
                 .andExpect(status().isOk());
 
         awaitJobStatus(id, "COMPLETED");
 
-        mockMvc.perform(get("/api/jobs/{id}/executions", id))
+        mockMvc.perform(get("/api/jobs/{id}/executions", id)
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(2));
 
-        mockMvc.perform(post("/api/jobs/{id}/retry", id))
+        mockMvc.perform(post("/api/jobs/{id}/retry", id)
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isConflict());
     }
 
@@ -261,9 +295,11 @@ class JobApiIntegrationTest {
                 }
                 """;
         String id1 = objectMapper.readTree(mockMvc.perform(post("/api/jobs")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer())
                         .contentType(MediaType.APPLICATION_JSON).content(holdBody))
                 .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString()).get("id").asText();
         String id2 = objectMapper.readTree(mockMvc.perform(post("/api/jobs")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer())
                         .contentType(MediaType.APPLICATION_JSON).content(holdBody))
                 .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString()).get("id").asText();
 
@@ -271,7 +307,8 @@ class JobApiIntegrationTest {
         awaitJobStatus(id2, "RUNNING");
 
         // Deleting a RUNNING job must return 409 Conflict
-        mockMvc.perform(delete("/api/jobs/{id}", id1))
+        mockMvc.perform(delete("/api/jobs/{id}", id1)
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isConflict());
 
         // Third job stays queued because both workers are busy
@@ -282,40 +319,48 @@ class JobApiIntegrationTest {
                   "priority": 10
                 }
                 """;
-        mockMvc.perform(post("/api/jobs").contentType(MediaType.APPLICATION_JSON).content(queuedBody))
+        mockMvc.perform(post("/api/jobs")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer())
+                        .contentType(MediaType.APPLICATION_JSON).content(queuedBody))
                 .andExpect(status().isCreated());
 
-        mockMvc.perform(get("/api/scheduler/queue"))
+        mockMvc.perform(get("/api/scheduler/queue")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.activePolicy").value("PRIORITY"))
                 .andExpect(jsonPath("$.size").value(1))
                 .andExpect(jsonPath("$.jobs[0].name").value("queued-noop"));
 
-        mockMvc.perform(get("/api/scheduler/workers"))
+        mockMvc.perform(get("/api/scheduler/workers")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalWorkers").value(2))
                 .andExpect(jsonPath("$.activeWorkers").value(2))
                 .andExpect(jsonPath("$.availableWorkers").value(0));
 
-        mockMvc.perform(get("/api/scheduler/metrics"))
+        mockMvc.perform(get("/api/scheduler/metrics")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalJobs").value(3))
                 .andExpect(jsonPath("$.runningJobs").value(2))
                 .andExpect(jsonPath("$.readyJobs").value(1));
 
         mockMvc.perform(put("/api/scheduler/policy")
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"policy\":\"HYBRID\",\"priorityWeight\":12.0}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.activePolicy").value("HYBRID"));
 
         // Cancel id1 and release id2
-        mockMvc.perform(post("/api/jobs/{id}/cancel", id1))
+        mockMvc.perform(post("/api/jobs/{id}/cancel", id1)
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("CANCELLED"));
 
         // Re-cancelling a terminal CANCELLED job returns 409 Conflict
-        mockMvc.perform(post("/api/jobs/{id}/cancel", id1))
+        mockMvc.perform(post("/api/jobs/{id}/cancel", id1)
+                        .header(HttpHeaders.AUTHORIZATION, adminBearer()))
                 .andExpect(status().isConflict());
 
         blockerReleaseLatch.countDown();
